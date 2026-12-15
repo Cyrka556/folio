@@ -7,6 +7,7 @@ import { tags as t } from '@lezer/highlight';
 import { autocompletion } from '@codemirror/autocomplete';
 import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { diffWords } from 'diff';
+import { linter, forceLinting, openLintPanel, diagnosticCount, lintKeymap } from '@codemirror/lint';
 
 // ---------- utilities ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -53,10 +54,11 @@ const defaults = {
   workerUrl: '', workerToken: '', apiKey: '',
   liveProvider: 'workers-ai', liveModel: '@cf/google/gemma-4-26b-a4b-it',
   deepProvider: 'claude', deepModel: 'claude-sonnet-5-5',
-  autoReview: true, delay: 5, lastProject: null, v: 2,
+  autoReview: true, reviewOnPause: false, delay: 8, spellcheck: true, words: [], lastProject: null, v: 3,
 };
 let S = { ...defaults, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')) };
-if (S.v !== 2) Object.assign(S, { v: 2, liveProvider: defaults.liveProvider, liveModel: defaults.liveModel, deepProvider: 'claude', delay: 5 });
+if ((S.v || 0) < 2) Object.assign(S, { liveProvider: defaults.liveProvider, liveModel: defaults.liveModel, deepProvider: 'claude' });
+if ((S.v || 0) < 3) Object.assign(S, { v: 3, reviewOnPause: false, delay: 8, spellcheck: true, words: S.words || [] });
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
 // ---------- themes ----------
@@ -268,6 +270,81 @@ async function syncAll() {
   finally { syncing = false; }
 }
 
+// ---------- local spelling, grammar and punctuation (Harper, no AI) ----------
+const HARPER = 'https://cdn.jsdelivr.net/npm/harper.js@3.2.0/dist/';
+let harper = null, harperState = 'off';
+async function loadHarper() {
+  if (harper || harperState === 'loading') return harper;
+  harperState = 'loading'; renderCheckState();
+  try {
+    const idx = HARPER + 'index.js', bin = HARPER + 'binary.js';
+    const [{ LocalLinter, Dialect }, { binary }] = await Promise.all([import(idx), import(bin)]);
+    const l = new LocalLinter({ binary });
+    await l.setup();
+    await l.setDialect(Dialect.British);
+    try {
+      const cfg = await binary.getDefaultLintConfig();
+      for (const k of Object.keys(cfg)) if (/ctrl/i.test(k)) cfg[k] = false;
+      Object.assign(cfg, { UseTitleCase: false, OxfordComma: false });
+      await l.setLintConfig(cfg);
+    } catch (e) { console.warn('Harper config', e); }
+    if (S.words.length) await l.importWords(S.words);
+    harper = l; harperState = 'ready';
+  } catch (e) {
+    console.warn('Harper failed to load', e); harperState = 'failed';
+  }
+  renderCheckState();
+  if (view) { view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); forceLinting(view); }
+  return harper;
+}
+const nativeSpell = new Compartment();
+const nativeSpellExt = () => EditorView.contentAttributes.of({ spellcheck: S.spellcheck && harperState === 'failed' ? 'true' : 'false', lang: 'en-GB' });
+function charToUtf16(text) {
+  if (!/[\uD800-\uDFFF]/.test(text)) return (i) => i;
+  const map = []; let u = 0;
+  for (const ch of text) { map.push(u); u += ch.length; }
+  map.push(u);
+  return (i) => map[Math.min(i, map.length - 1)];
+}
+const SEVERITY = { Spelling: 'error', Grammar: 'warning', Agreement: 'warning', Punctuation: 'warning', Capitalization: 'warning', Repetition: 'warning', WordChoice: 'info', Style: 'info', Readability: 'info', Formatting: 'info', Miscellaneous: 'info', Enhancement: 'info', Usage: 'warning' };
+async function harperSource(v) {
+  if (!S.spellcheck) return [];
+  const h = harper || await loadHarper();
+  if (!h) return [];
+  const text = v.state.doc.toString();
+  const lints = await h.lint(text, { language: 'markdown' });
+  const conv = charToUtf16(text);
+  const out = [];
+  for (const l of lints) {
+    const sp = l.span(), from = conv(sp.start), to = conv(sp.end);
+    if (to > v.state.doc.length || from >= to) continue;
+    const kind = l.lint_kind(), word = text.slice(from, to);
+    if (/^ctrl$/i.test(word) || (word.length === 1 && text[from - 1] === '+')) continue;
+    const actions = l.suggestions().slice(0, 4).map((sg) => {
+      const rep = sg.get_replacement_text();
+      return { name: rep ? rep : 'Remove', apply: (view, f, t) => view.dispatch({ changes: { from: f, to: t, insert: rep } }) };
+    });
+    if (kind === 'Spelling') actions.push({ name: 'Add to dictionary', apply: () => addWord(word) });
+    out.push({ from, to, severity: SEVERITY[kind] || 'warning', source: l.lint_kind_pretty(), message: l.message(), actions });
+  }
+  setTimeout(renderCheckState, 0);
+  return out;
+}
+async function addWord(w) {
+  w = w.trim(); if (!w || S.words.includes(w)) return;
+  S.words.push(w); saveSettings();
+  if (harper) await harper.importWords([w]);
+  forceLinting(view); toast(`Added "${w}" to your dictionary`);
+}
+function renderCheckState() {
+  const el = $('#checkstate'); if (!el) return;
+  if (!S.spellcheck) { el.textContent = 'Checks off'; return; }
+  if (harperState === 'loading') { el.textContent = 'Loading checker…'; return; }
+  if (harperState === 'failed') { el.textContent = 'Browser spellcheck'; return; }
+  const n = view ? diagnosticCount(view.state) : 0;
+  el.textContent = n ? `${n} issue${n === 1 ? '' : 's'}` : 'No issues';
+}
+
 // ---------- editor ----------
 const highlight = HighlightStyle.define([
   { tag: [t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6, t.heading], color: 'var(--heading)', fontWeight: '600' },
@@ -338,6 +415,14 @@ const editorTheme = EditorView.theme({
   '.cm-tooltip': { backgroundColor: 'var(--panel2)', color: 'var(--fg)', border: '1px solid var(--line)' },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--sel)', color: 'var(--fg)' },
   '.cm-panels': { backgroundColor: 'var(--panel2)', color: 'var(--fg)' },
+  '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy var(--error)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
+  '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy var(--accent)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
+  '.cm-lintRange-info': { backgroundImage: 'none', textDecoration: 'underline dotted var(--markup)', textUnderlineOffset: '4px' },
+  '.cm-tooltip-lint': { padding: '4px 0', maxWidth: '380px' },
+  '.cm-diagnostic': { padding: '6px 10px', borderLeftWidth: '3px', fontFamily: 'system-ui, sans-serif', fontSize: '13px' },
+  '.cm-diagnostic-error': { borderLeftColor: 'var(--error)' }, '.cm-diagnostic-warning': { borderLeftColor: 'var(--accent)' }, '.cm-diagnostic-info': { borderLeftColor: 'var(--markup)' },
+  '.cm-diagnosticAction': { backgroundColor: 'var(--sel)', color: 'var(--fg)', borderRadius: '4px', padding: '2px 8px', margin: '6px 6px 0 0', border: 'none', font: 'inherit', cursor: 'pointer' },
+  '.cm-diagnosticSource': { opacity: 0.6, fontSize: '11px' },
 });
 
 const editable = new Compartment();
@@ -359,9 +444,10 @@ function baseExtensions() {
       { key: 'Mod-Shift-Enter', run: () => { reviewDocument(); return true; } },
       { key: 'Mod-s', run: () => { saveDraftPrompt(); return true; } },
       { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
-      ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab,
+      ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...lintKeymap, indentWithTab,
     ]),
     wikiLinks, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
+    linter(harperSource, { delay: 500 }), nativeSpell.of(nativeSpellExt()),
     EditorView.updateListener.of(onEditorUpdate),
   ];
 }
@@ -644,7 +730,7 @@ function wikiContext(text) {
 }
 
 const REVIEW_SYSTEM = (max) => `You are a quiet co-writer inside a prose editor, like a code assistant but for creative writing.
-Review only the TARGET text. Offer at most ${max} small, high-value suggestions: tense consistency, word choice, phrasing, grammar or punctuation, consistency with the project notes and wiki, or a short question for the author.
+Review only the TARGET text. Offer at most ${max} small, high-value suggestions: tense consistency, word choice, phrasing, consistency with the project notes and wiki, or a short question for the author.\nSpelling, basic grammar and punctuation are already handled by a separate checker: do not flag them unless an error changes the meaning.
 Preserve the author's voice, style and intent. Prefer minimal edits; never rewrite a whole paragraph. If the text is fine, return no suggestions. Never flag something purely as a matter of taste.
 Respond with JSON only, no prose, in this shape:
 {"suggestions":[{"type":"tense|word|phrasing|grammar|consistency|question","quote":"the shortest exact span copied verbatim from TARGET","replacement":"replacement text for quote (empty string for a question)","note":"why, in 15 words or fewer"}]}`;
@@ -658,7 +744,7 @@ function buildUser(target, prev) {
 
 function scheduleReview() {
   clearTimeout(reviewTimer);
-  if (!S.autoReview || !canUse('live') || !cur) return;
+  if (!S.autoReview || !S.reviewOnPause || !canUse('live') || !cur) return;
   reviewTimer = setTimeout(() => reviewParagraph(false), S.delay * 1000);
 }
 function reviewSoon() {
@@ -754,7 +840,7 @@ function renderCowriter() {
     return;
   }
   const ordered = [...suggestions].sort((a, b) => (liveRange(a.id)?.from ?? 0) - (liveRange(b.id)?.from ?? 0));
-  const status = cwStatus === 'thinking' ? 'Reading…' : cwStatus === 'error' ? `Couldn't review: ${esc(cwStatus_msg)}` : cwStatus === 'clean' && !ordered.length ? 'Looks good. Nothing to suggest.' : S.autoReview ? `${S.liveProvider === 'workers-ai' ? 'Workers AI' : 'Claude'} · after a paragraph or ${S.delay}s pause` : 'Auto-review off';
+  const status = cwStatus === 'thinking' ? 'Reading…' : cwStatus === 'error' ? `Couldn't review: ${esc(cwStatus_msg)}` : cwStatus === 'clean' && !ordered.length ? 'Looks good. Nothing to suggest.' : S.autoReview ? `${S.liveProvider === 'workers-ai' ? 'Workers AI' : 'Claude'} · reviews each finished paragraph${S.reviewOnPause ? ` or ${S.delay}s pause` : ''}` : 'Auto-review off';
   let h = `<div class="cwbar"><span class="cwstat ${cwStatus}">${status}</span><span class="acts2"><button data-act="review-para" title="Ctrl+Enter">Paragraph</button><button data-act="review-doc" title="Ctrl+Shift+Enter">Whole doc</button></span></div>`;
   h += ordered.map((s) => `<div class="sugg t-${s.type}" data-sid="${s.id}">
     <div class="shead"><span class="chip c-${s.type}">${TYPE_LABEL[s.type]}</span><button class="link" data-act="show" data-sid="${s.id}">Show</button></div>
@@ -826,8 +912,12 @@ function openSettings() {
     <label>Provider <select id="s-deepp">${opt('claude', S.deepProvider, 'Claude')}${opt('workers-ai', S.deepProvider, 'Cloudflare Workers AI')}</select></label>
     <label>Model <input id="s-deep" value="${esc(S.deepModel)}"></label>
     <p class="hint">Workers AI models on the free plan include @cf/google/gemma-4-26b-a4b-it (default, fast), @cf/zai-org/glm-4.7-flash and @cf/nvidia/nemotron-3-120b-a12b (bigger, slower). Claude models: claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5.</p>
-    <label class="chk"><input id="s-auto" type="checkbox" ${S.autoReview ? 'checked' : ''}> Review automatically when I pause</label>
-    <label>Pause before reviewing (seconds) <input id="s-delay" type="number" min="1" max="30" value="${S.delay}"></label>
+    <h4>Checks</h4>
+    <label class="chk"><input id="s-spell" type="checkbox" ${S.spellcheck ? 'checked' : ''}> Spelling, grammar and punctuation (runs on this device, British English, no AI)</label>
+    <label class="chk"><input id="s-auto" type="checkbox" ${S.autoReview ? 'checked' : ''}> AI co-writer reviews each paragraph when I finish it (press Enter)</label>
+    <label class="chk"><input id="s-pause" type="checkbox" ${S.reviewOnPause ? 'checked' : ''}> Also review when I pause mid-paragraph</label>
+    <label>Pause length (seconds) <input id="s-delay" type="number" min="2" max="60" value="${S.delay}"></label>
+    <label>Personal dictionary <input id="s-words" value="${esc(S.words.join(', '))}" placeholder="Ardenfall, Irving"></label>
     <h4>Project</h4>
     <div class="btnrow"><button data-act2="export-ms">Export manuscript (.md)</button><button data-act2="export-json">Back up project</button><button data-act2="import">Import .md or backup</button></div>
   </div>`);
@@ -844,10 +934,13 @@ function openSettings() {
       liveProvider: $('#s-livep').value, deepProvider: $('#s-deepp').value,
       liveModel: $('#s-live').value.trim() || ($('#s-livep').value === 'workers-ai' ? '@cf/google/gemma-4-26b-a4b-it' : 'claude-haiku-5-5'),
       deepModel: $('#s-deep').value.trim() || ($('#s-deepp').value === 'workers-ai' ? '@cf/nvidia/nemotron-3-120b-a12b' : 'claude-sonnet-5-5'),
-      autoReview: $('#s-auto').checked, delay: Math.max(1, +$('#s-delay').value || 5),
+      autoReview: $('#s-auto').checked, reviewOnPause: $('#s-pause').checked, delay: Math.max(2, +$('#s-delay').value || 8),
+      spellcheck: $('#s-spell').checked, words: $('#s-words').value.split(',').map((w) => w.trim()).filter(Boolean),
     });
     if (P.style !== $('#s-style').value) { P.style = $('#s-style').value; persist(); }
     saveSettings(); applyTheme(); renderRight();
+    if (harper) harper.importWords(S.words).catch(() => {});
+    view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); forceLinting(view); renderCheckState();
     clearTimeout(live._s); live._s = setTimeout(syncAll, 1500);
   };
   $('#modal .form').addEventListener('input', live);
@@ -931,6 +1024,7 @@ async function boot() {
   $('#doctitle').addEventListener('input', (e) => { cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
   $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
   $('#btn-settings').addEventListener('click', openSettings);
+  $('#checkstate').addEventListener('click', () => { openLintPanel(view); });
   $('#btn-focus').addEventListener('click', toggleFocus);
   $('#btn-draft').addEventListener('click', saveDraftPrompt);
   $('#modal').addEventListener('click', (e) => {
