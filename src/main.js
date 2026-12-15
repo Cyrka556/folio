@@ -285,6 +285,7 @@ async function syncAll() {
 // ---------- local spelling, grammar and punctuation (Harper, no AI) ----------
 const HARPER = new URL('harper/', location.href).href;
 let harper = null, harperState = 'off';
+const ignored = new Set();
 async function loadHarper() {
   if (harper || harperState === 'loading') return harper;
   harperState = 'loading'; renderCheckState();
@@ -332,12 +333,23 @@ async function harperSource(v) {
     if (to > v.state.doc.length || from >= to) continue;
     const kind = l.lint_kind(), word = text.slice(from, to);
     if (/^ctrl$/i.test(word) || (word.length === 1 && text[from - 1] === '+')) continue;
-    const actions = l.suggestions().slice(0, 4).map((sg) => {
-      const rep = sg.get_replacement_text();
-      return { name: rep ? rep : 'Remove', apply: (view, f, t) => view.dispatch({ changes: { from: f, to: t, insert: rep } }) };
+    const key = kind + '|' + word;
+    if (ignored.has(key)) continue;
+    const seen = new Set();
+    const reps = l.suggestions().map((sg) => sg.get_replacement_text()).filter((r) => !seen.has(r) && seen.add(r)).slice(0, kind === 'Spelling' ? 3 : 2);
+    const actions = reps.map((rep, i) => ({
+      name: rep ? rep : `Remove “${word.trim()}”`,
+      markClass: i === 0 ? 'cm-act-primary' : 'cm-act-alt',
+      apply: (view, f, t) => view.dispatch({ changes: { from: f, to: t, insert: rep } }),
+    }));
+    if (kind === 'Spelling') actions.push({ name: 'Add to dictionary', markClass: 'cm-act-link', apply: () => addWord(word) });
+    actions.push({ name: 'Ignore', markClass: 'cm-act-link', apply: () => { ignored.add(key); forceLinting(view); } });
+    const label = kind === 'Spelling' ? 'Spelling' : l.lint_kind_pretty();
+    const msg = kind === 'Spelling' ? `Possible misspelling of <b>${esc(word)}</b>` : esc(l.message()).replace(/`([^`]+)`/g, '<b>$1</b>');
+    out.push({
+      from, to, severity: SEVERITY[kind] || 'warning', message: l.message(), actions,
+      renderMessage: () => { const el = document.createElement('span'); el.innerHTML = `<span class="lchip lchip-${SEVERITY[kind] || 'warning'}">${esc(label)}</span>${msg}`; return el; },
     });
-    if (kind === 'Spelling') actions.push({ name: 'Add to dictionary', apply: () => addWord(word) });
-    out.push({ from, to, severity: SEVERITY[kind] || 'warning', source: l.lint_kind_pretty(), message: l.message(), actions });
   }
   setTimeout(renderCheckState, 0);
   return out;
@@ -430,11 +442,21 @@ const editorTheme = EditorView.theme({
   '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy var(--error)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
   '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy var(--accent)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
   '.cm-lintRange-info': { backgroundImage: 'none', textDecoration: 'underline dotted var(--markup)', textUnderlineOffset: '4px' },
-  '.cm-tooltip-lint': { padding: '4px 0', maxWidth: '380px' },
-  '.cm-diagnostic': { padding: '6px 10px', borderLeftWidth: '3px', fontFamily: 'system-ui, sans-serif', fontSize: '13px' },
+  '.cm-tooltip-lint': { padding: '4px 0', maxWidth: '480px' },
   '.cm-diagnostic-error': { borderLeftColor: 'var(--error)' }, '.cm-diagnostic-warning': { borderLeftColor: 'var(--accent)' }, '.cm-diagnostic-info': { borderLeftColor: 'var(--markup)' },
-  '.cm-diagnosticAction': { backgroundColor: 'var(--sel)', color: 'var(--fg)', borderRadius: '4px', padding: '2px 8px', margin: '6px 6px 0 0', border: 'none', font: 'inherit', cursor: 'pointer' },
-  '.cm-diagnosticSource': { opacity: 0.6, fontSize: '11px' },
+  '.cm-diagnostic': { padding: '8px 12px 10px', borderLeftWidth: '3px', fontFamily: 'system-ui, sans-serif', fontSize: '13px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' },
+  '.cm-diagnosticText': { flexBasis: '100%', marginBottom: '4px', lineHeight: '1.5' },
+  '.cm-diagnosticText b': { fontWeight: '600', color: 'var(--fg)' },
+  '.lchip': { display: 'inline-block', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.07em', padding: '1px 7px', borderRadius: '10px', marginRight: '8px', background: 'var(--panel2)', verticalAlign: '1px' },
+  '.lchip-error': { color: 'var(--error)' }, '.lchip-warning': { color: 'var(--accent)' }, '.lchip-info': { color: 'var(--dim)' },
+  '.cm-diagnosticAction': { font: 'inherit', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', padding: '3px 10px', margin: '0', border: '1px solid var(--line)', backgroundColor: 'transparent', color: 'var(--fg)' },
+  '.cm-diagnosticAction u': { textDecoration: 'none' },
+  '.cm-diagnosticAction:hover': { backgroundColor: 'var(--sel)' },
+  '.cm-diagnosticAction.cm-act-primary': { backgroundColor: 'var(--accent)', borderColor: 'var(--accent)', color: 'var(--bg)', fontWeight: '600' },
+  '.cm-diagnosticAction.cm-act-primary:hover': { filter: 'brightness(1.08)', backgroundColor: 'var(--accent)' },
+  '.cm-diagnosticAction.cm-act-link': { border: 'none', padding: '3px 4px', color: 'var(--dim)', fontSize: '12px' },
+  '.cm-diagnosticAction.cm-act-link:hover': { color: 'var(--fg)', backgroundColor: 'transparent', textDecoration: 'underline' },
+  '.cm-diagnosticSource': { display: 'none' },
 });
 
 const editable = new Compartment();
