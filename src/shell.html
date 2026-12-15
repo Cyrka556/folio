@@ -116,6 +116,56 @@ footer button.link{font:inherit;color:var(--dim)}footer{grid-column:1/-1;display
 #linkprompt.show{display:block}.lphead{font-size:13px;margin-bottom:8px}.lphead b{color:var(--heading)}
 .lpcats{display:flex;flex-wrap:wrap;gap:6px}.lpcats button{font-size:12px;padding:3px 9px}
 .lpalias{margin-top:8px}.lpalias select{width:100%;font-size:12px}.lpfoot{text-align:right;margin-top:6px}
+@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-400-normal.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-400-italic.woff2) format('woff2');font-weight:400;font-style:italic;font-display:swap}@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-600-normal.woff2) format('woff2');font-weight:600;font-style:normal;font-display:swap}@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-600-italic.woff2) format('woff2');font-weight:600;font-style:italic;font-display:swap}@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-700-normal.woff2) format('woff2');font-weight:700;font-style:normal;font-display:swap}@font-face{font-family:'EB Garamond';src:url(fonts/eb-garamond-latin-700-italic.woff2) format('woff2');font-weight:700;font-style:italic;font-display:swap}@font-face{font-family:'Libre Baskerville';src:url(fonts/libre-baskerville-latin-400-normal.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}@font-face{font-family:'Libre Baskerville';src:url(fonts/libre-baskerville-latin-400-italic.woff2) format('woff2');font-weight:400;font-style:italic;font-display:swap}@font-face{font-family:'Libre Baskerville';src:url(fonts/libre-baskerville-latin-700-normal.woff2) format('woff2');font-weight:700;font-style:normal;font-display:swap}@font-face{font-family:'Libre Baskerville';src:url(fonts/libre-baskerville-latin-700-italic.woff2) format('woff2');font-weight:700;font-style:italic;font-display:swap}@font-face{font-family:'Crimson Pro';src:url(fonts/crimson-pro-latin-400-normal.woff2) format('woff2');font-weight:400;font-style:normal;font-display:swap}@font-face{font-family:'Crimson Pro';src:url(fonts/crimson-pro-latin-400-italic.woff2) format('woff2');font-weight:400;font-style:italic;font-display:swap}@font-face{font-family:'Crimson Pro';src:url(fonts/crimson-pro-latin-600-normal.woff2) format('woff2');font-weight:600;font-style:normal;font-display:swap}@font-face{font-family:'Crimson Pro';src:url(fonts/crimson-pro-latin-600-italic.woff2) format('woff2');font-weight:600;font-style:italic;font-display:swap}
+#book{position:fixed;inset:0;z-index:45;display:none;flex-direction:column;--paper:#F7F3EA;--ink:#262320;--soft:#7a7168;--rule:#d9d1c3}
+#book.show{display:flex}
+#book[data-mode=dark]{--paper:#1E1C19;--ink:#DDD6C9;--soft:#8f877b;--rule:#3a3631}
+.bkbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);font-size:12px}
+.bkbar .grp{display:flex;gap:2px;background:var(--panel2);border-radius:7px;padding:2px}
+.bkbar .grp button{border:none;padding:3px 9px;font-size:12px;border-radius:5px;color:var(--dim)}
+.bkbar .grp button.on{background:var(--sel);color:var(--fg)}
+.bkbar select{font-size:12px;padding:3px 6px}.bkbar .sp{flex:1}.bkbar .lbl{color:var(--dim);margin-left:6px}
+#bookinfo{color:var(--dim)}
+#bookscroll{flex:1;overflow:auto;background:color-mix(in srgb,var(--paper) 88%,#000);padding:40px 16px 120px}
+#book[data-mode=dark] #bookscroll{background:#141311}
+#bookpage{max-width:34em;margin:0 auto;background:var(--paper);color:var(--ink);padding:72px 64px 96px;box-shadow:0 2px 18px rgba(0,0,0,.18);font-size:19px;line-height:1.55;font-kerning:normal;font-variant-ligatures:common-ligatures oldstyle-nums;hyphens:auto;-webkit-hyphens:auto}
+#book[data-size=s] #bookpage{font-size:16.5px}#book[data-size=l] #bookpage{font-size:21.5px}
+#book[data-spacing=compact] #bookpage{line-height:1.38}#book[data-spacing=airy] #bookpage{line-height:1.8}
+#book.justify #bookpage p{text-align:justify}
+#bookpage p{margin:0;text-indent:1.4em;orphans:2;widows:2}
+#bookpage p.bk-first,#bookpage .bk-break+p,#bookpage blockquote+p{text-indent:0}
+#book.dropcap #bookpage p.bk-first::first-letter{float:left;font-size:3.6em;line-height:.82;padding:.06em .08em 0 0;font-weight:400}
+#bookpage .bk-title{text-align:center;font-size:2em;margin:1em 0 2em;letter-spacing:.04em}
+#bookpage h1.bk-chapter{text-align:center;font-weight:400;font-size:1.5em;letter-spacing:.12em;text-transform:uppercase;margin:2.2em 0 1.6em}
+#bookpage h1.bk-chapter:first-child{margin-top:.6em}
+#bookpage .bk-h{text-align:center;font-weight:400;margin:1.8em 0 1.1em;line-height:1.3}
+#bookpage h2.bk-h1{font-size:1.45em;letter-spacing:.06em}
+#bookpage h3.bk-h2{font-size:1.05em;font-variant:small-caps;letter-spacing:.12em;text-transform:lowercase}
+#bookpage h4.bk-h3,#bookpage h4{font-size:1em;font-style:italic}
+#bookpage .bk-break{text-align:center;margin:1.1em 0;color:var(--soft);letter-spacing:.3em}
+#bookpage blockquote{margin:.9em 1.6em;font-style:italic;text-indent:0}
+#bookpage .bk-li{text-indent:0;padding-left:1.2em;position:relative}#bookpage .bk-li::before{content:'–';position:absolute;left:0}
+#bookpage code{font-family:ui-monospace,monospace;font-size:.85em}
+#bookpage strong{font-weight:600}
+#bookpage ::selection{background:color-mix(in srgb,#c9a227 35%,transparent)}
+#booktools{position:fixed;z-index:46;display:none;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:4px;box-shadow:0 6px 20px rgba(0,0,0,.3)}
+#booktools.show{display:flex}
+#booktools button{border:none;font-size:12px;padding:4px 9px;border-radius:6px;color:var(--fg)}
+#booktools button.on{background:var(--sel)}
+#booktools .sep{width:1px;background:var(--line);margin:3px 4px}
+@media (max-width:700px){#bookpage{padding:36px 22px 60px}}
+@media print{
+ body.printing .app,body.printing .bkbar,body.printing #booktools,body.printing #toast,body.printing #linkprompt,body.printing #modal{display:none!important}
+ body.printing{background:#fff}
+ body.printing #book{position:static;display:block;--paper:#fff;--ink:#000;--soft:#555}
+ body.printing #bookscroll{overflow:visible;padding:0;background:#fff}
+ body.printing #bookpage{max-width:none;padding:0;box-shadow:none;background:#fff;color:#000;font-size:10.5pt}
+ body.printing #book[data-size=s] #bookpage{font-size:9.5pt} body.printing #book[data-size=l] #bookpage{font-size:12pt}
+ body.printing #bookpage h1.bk-chapter{break-before:page;margin-top:28mm}
+ body.printing #bookpage h1.bk-chapter:first-child,body.printing #bookpage .bk-title+h1.bk-chapter{break-before:auto}
+ body.printing #bookpage .bk-title{break-after:page;margin-top:60mm}
+ body.printing #bookpage h2,body.printing #bookpage h3,body.printing #bookpage h4{break-after:avoid}
+}
 #toast{position:fixed;bottom:44px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--panel2);border:1px solid var(--line);padding:8px 16px;border-radius:8px;opacity:0;transition:.25s;pointer-events:none;z-index:60}
 #toast.show{opacity:1;transform:translateX(-50%)}
 body.focus .app{grid-template-columns:0 minmax(0,1fr) 0;grid-template-rows:0 minmax(0,1fr) 0}
@@ -123,6 +173,7 @@ body.focus aside,body.focus header,body.focus footer{visibility:hidden}
 body.focus .cm-gutters{opacity:.35}
 @media (max-width:1100px){.app{grid-template-columns:210px minmax(0,1fr) 280px}}
 </style>
+<style id="pagestyle"></style>
 </head>
 <body>
 <div class="app">
@@ -134,6 +185,7 @@ body.focus .cm-gutters{opacity:.35}
     <input id="doctitle" aria-label="Document title">
     <span class="sp"></span>
     <button id="btn-draft" title="Save a draft version (Ctrl+S)">Save draft</button>
+    <button id="btn-review" title="Read it as a printed book (Ctrl+Shift+P)">Review</button>
     <button id="btn-focus" title="Focus mode (Ctrl+. or Esc to leave)">Focus</button>
     <button id="btn-settings" title="Settings">Settings</button>
   </header>
@@ -152,6 +204,29 @@ body.focus .cm-gutters{opacity:.35}
   <footer><span><span id="stat"></span> · <button id="checkstate" class="link" title="Show all issues (Ctrl+Shift+M)">Checks</button></span><span><span id="savestate">Saved</span> · <span id="syncstate">Sync off</span> · Ctrl+Enter review · Ctrl+S draft · Ctrl+F find</span></footer>
 </div>
 <div id="modal"></div>
+<div id="book">
+  <div class="bkbar">
+    <b style="color:var(--heading)">Review</b><span id="bookinfo"></span>
+    <span class="sp"></span>
+    <div class="grp"><button data-bk="scope:doc">This document</button><button data-bk="scope:all">Whole manuscript</button></div>
+    <span class="lbl">Font</span><select id="bkfont"><option value="garamond">EB Garamond</option><option value="baskerville">Libre Baskerville</option><option value="crimson">Crimson Pro</option><option value="system">System serif</option></select>
+    <div class="grp"><button data-bk="size:s">S</button><button data-bk="size:m">M</button><button data-bk="size:l">L</button></div>
+    <div class="grp"><button data-bk="spacing:compact">Tight</button><button data-bk="spacing:normal">Normal</button><button data-bk="spacing:airy">Airy</button></div>
+    <div class="grp"><button data-bk="justify">Justified</button><button data-bk="dropcap">Drop cap</button></div>
+    <div class="grp"><button data-bk="mode:light">Light</button><button data-bk="mode:dark">Dark</button></div>
+    <span class="lbl">Export</span><select id="bkpage" title="Page size for PDF"><option value="bformat">Paperback</option><option value="a5">A5</option><option value="a4">A4</option></select>
+    <div class="grp"><button data-bkact="pdf" title="Save as PDF via the print dialog">PDF</button><button data-bkact="html" title="Standalone web page with fonts">HTML</button><button data-bkact="md">.md</button><button data-bkact="txt">.txt</button></div>
+    <button data-bkact="close" title="Back to writing (Esc)">Close</button>
+  </div>
+  <div id="bookscroll"><article id="bookpage" lang="en-GB"></article></div>
+</div>
+<div id="booktools">
+  <button data-fmt="p" title="Normal paragraph">Text</button><button data-fmt="h1" title="Heading 1">H1</button><button data-fmt="h2" title="Heading 2">H2</button><button data-fmt="h3" title="Heading 3">H3</button><button data-fmt="quote" title="Quotation">Quote</button><button data-fmt="li" title="List item">List</button>
+  <span class="sep"></span>
+  <button data-inl="b" title="Bold"><b>B</b></button><button data-inl="i" title="Italic"><i>I</i></button><button data-inl="clear" title="Remove bold and italic">Clear</button>
+  <span class="sep"></span>
+  <button data-bkact="break" title="Insert a scene break after this paragraph">⁂</button>
+</div>
 <div id="toast"></div>
 <div id="linkprompt"></div>
 <script>/*APP*/</script>

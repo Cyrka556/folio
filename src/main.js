@@ -166,7 +166,7 @@ const syncOn = () => !!(S.workerUrl && S.workerToken);
 const strHash = (str) => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + str.length.toString(36); };
 const cleanDoc = (d) => { const o = {}; for (const k of Object.keys(d)) if (k[0] !== '_' && k !== 'updated') o[k] = d[k]; return o; };
 const hashDoc = (d) => strHash(JSON.stringify(cleanDoc(d)));
-const metaOf = (p) => ({ title: p.title, style: p.style, categories: p.categories, collapsed: p.collapsed || [], created: p.created });
+const metaOf = (p) => ({ title: p.title, style: p.style, categories: p.categories, collapsed: p.collapsed || [], created: p.created, words: p.words || [] });
 const hashMeta = (m) => strHash(JSON.stringify(m));
 function setSync(text) { const el = $('#syncstate'); if (el) el.textContent = text; }
 async function api(method, path, body) {
@@ -308,10 +308,12 @@ async function loadHarper() {
     console.warn('Harper failed to load', e); harperState = 'failed';
   }
   renderCheckState();
-  if (view) { view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); forceLinting(view); }
+  if (view) { view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); relintNow(); }
   return harper;
 }
 const nativeSpell = new Compartment();
+const relint = StateEffect.define();
+function relintNow() { if (!view) return; view.dispatch({ effects: relint.of(null) }); forceLinting(view); }
 const nativeSpellExt = () => EditorView.contentAttributes.of({ spellcheck: S.spellcheck && harperState === 'failed' ? 'true' : 'false', lang: 'en-GB' });
 function charToUtf16(text) {
   if (!/[\uD800-\uDFFF]/.test(text)) return (i) => i;
@@ -339,6 +341,7 @@ async function harperSource(v) {
     if (/^ctrl$/i.test(word) || (word.length === 1 && text[from - 1] === '+')) continue;
     const key = kind + '|' + word;
     if (ignored.has(key)) continue;
+    if (kind === 'Spelling' && knownWord(word)) continue;
     const seen = new Set();
     const reps = l.suggestions().map((sg) => sg.get_replacement_text()).filter((r) => !seen.has(r) && seen.add(r)).slice(0, kind === 'Spelling' ? 3 : 2);
     const actions = reps.map((rep, i) => ({
@@ -347,7 +350,7 @@ async function harperSource(v) {
       apply: (view, f, t) => view.dispatch({ changes: { from: f, to: t, insert: rep } }),
     }));
     if (kind === 'Spelling') actions.push({ name: 'Add to dictionary', markClass: 'cm-act-link', apply: () => addWord(word) });
-    actions.push({ name: 'Ignore', markClass: 'cm-act-link', apply: () => { ignored.add(key); forceLinting(view); } });
+    actions.push({ name: 'Ignore', markClass: 'cm-act-link', apply: () => { ignored.add(key); relintNow(); } });
     const label = kind === 'Spelling' ? 'Spelling' : l.lint_kind_pretty();
     const msg = kind === 'Spelling' ? `Possible misspelling of <b>${esc(word)}</b>` : esc(l.message()).replace(/`([^`]+)`/g, '<b>$1</b>');
     out.push({
@@ -359,6 +362,12 @@ async function harperSource(v) {
   return out;
 }
 const importedWiki = new Set();
+function knownWord(w) {
+  const k = w.trim().toLowerCase().replace(/['’]s$/, '');
+  if (!k) return false;
+  if ((P?.words || []).some((x) => x.toLowerCase() === k) || S.words.some((x) => x.toLowerCase() === k)) return true;
+  return wikiEntries().some((d) => namesOf(d).some((n) => n.toLowerCase().split(/\s+/).includes(k)));
+}
 async function syncWikiWords(h) {
   if (!P) return;
   const fresh = [];
@@ -369,10 +378,11 @@ async function syncWikiWords(h) {
   if (fresh.length) await h.importWords(fresh);
 }
 async function addWord(w) {
-  w = w.trim(); if (!w || S.words.includes(w)) return;
-  S.words.push(w); saveSettings();
-  if (harper) await harper.importWords([w]);
-  forceLinting(view); toast(`Added "${w}" to your dictionary`);
+  w = w.trim(); if (!w || !P) return;
+  P.words = P.words || [];
+  if (!P.words.some((x) => x.toLowerCase() === w.toLowerCase())) { P.words.push(w); persist(); }
+  relintNow(); toast(`Added "${w}" to this project's dictionary`);
+  if (harper) harper.importWords([w]).catch(() => {});
 }
 function renderCheckState() {
   const el = $('#checkstate'); if (!el) return;
@@ -471,7 +481,7 @@ function renderAliases() {
 function aliasesChanged(rerender = true) {
   persist(); if (rerender) renderAliases();
   if (selectedEntity) selectEntity(selectedEntity, true);
-  forceLinting(view);
+  relintNow();
 }
 function addAlias(v) {
   const name = v.replace(/,/g, ' ').trim(); if (!name || !cur || cur.kind !== 'wiki') return;
@@ -518,7 +528,7 @@ function createFromLink(category) {
   const name = pendingLink; if (!name) return;
   if (!P.categories.includes(category)) P.categories.push(category);
   const d = addDoc(P, { kind: 'wiki', category, title: name, content: wikiTemplate(category) });
-  persist(); renderTree(); hideLinkPrompt(); forceLinting(view);
+  persist(); renderTree(); hideLinkPrompt(); relintNow();
   selectEntity(d); toast(`Added ${name} to ${category}`); view.focus(); checkNewLink();
 }
 function linkPromptClick(e) {
@@ -530,7 +540,7 @@ function linkPromptClick(e) {
 }
 function linkAliasPicked(e) {
   const d = P.docs[e.target.value]; const name = pendingLink; if (!d || !name) return;
-  d.aliases = [...aliasList(d), { name, note: '' }]; persist(); hideLinkPrompt(); forceLinting(view);
+  d.aliases = [...aliasList(d), { name, note: '' }]; persist(); hideLinkPrompt(); relintNow();
   selectEntity(d, true); toast(`${name} is now another name for ${d.title}`); view.focus(); checkNewLink();
 }
 
@@ -644,10 +654,11 @@ function baseExtensions() {
       { key: 'Mod-Shift-Enter', run: () => { reviewDocument(); return true; } },
       { key: 'Mod-s', run: () => { saveDraftPrompt(); return true; } },
       { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
+      { key: 'Mod-Shift-p', run: () => { openBook(); return true; } },
       ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...lintKeymap, indentWithTab,
     ]),
     wrapSelection, wikiLinks, entityHits, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
-    linter(harperSource, { delay: 500 }), nativeSpell.of(nativeSpellExt()),
+    linter(harperSource, { delay: 500, needsRefresh: (u) => u.transactions.some((tr) => tr.effects.some((e) => e.is(relint))) }), nativeSpell.of(nativeSpellExt()),
     EditorView.updateListener.of(onEditorUpdate),
   ];
 }
@@ -1144,7 +1155,7 @@ function openSettings() {
     if (P.style !== $('#s-style').value) { P.style = $('#s-style').value; persist(); }
     saveSettings(); applyTheme(); renderRight();
     if (harper) harper.importWords(S.words).catch(() => {});
-    view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); forceLinting(view); renderCheckState();
+    view.dispatch({ effects: nativeSpell.reconfigure(nativeSpellExt()) }); relintNow(); renderCheckState();
     clearTimeout(live._s); live._s = setTimeout(syncAll, 1500);
   };
   $('#modal .form').addEventListener('input', live);
@@ -1237,6 +1248,255 @@ async function projectPicked(v) {
   renderProjectPicker();
 }
 
+// ---------- Review: book-style preview with select-and-click formatting ----------
+const BOOK_FONTS = {
+  garamond: { label: 'EB Garamond', css: '"EB Garamond", Garamond, "Iowan Old Style", Georgia, serif' },
+  baskerville: { label: 'Libre Baskerville', css: '"Libre Baskerville", Baskerville, Georgia, serif' },
+  crimson: { label: 'Crimson Pro', css: '"Crimson Pro", "Palatino Linotype", Georgia, serif' },
+  system: { label: 'System serif', css: 'Georgia, "Times New Roman", serif' },
+};
+const bookDefaults = { font: 'garamond', size: 'm', spacing: 'normal', justify: true, dropcap: true, mode: 'light', scope: 'doc', page: 'bformat' };
+let B = { ...bookDefaults, ...(JSON.parse(localStorage.getItem('folio.book') || '{}')) };
+const saveBook = () => localStorage.setItem('folio.book', JSON.stringify(B));
+
+// Markdown -> HTML where every text run remembers where it came from in the source,
+// so a selection in the preview can be mapped back and edited in the Markdown.
+function inlineRuns(src, base) {
+  const out = []; let i = 0, text = '', textStart = 0;
+  const flush = () => { if (text) out.push(`<span data-s="${base + textStart}">${esc(text)}</span>`); text = ''; };
+  const stack = [];
+  while (i < src.length) {
+    const rest = src.slice(i);
+    let m;
+    if ((m = /^\[\[([^\]\n]+)\]\]/.exec(rest))) { flush(); out.push(`<span class="bk-link" data-s="${base + i + 2}">${esc(m[1])}</span>`); i += m[0].length; textStart = i; continue; }
+    if ((m = /^`([^`\n]+)`/.exec(rest))) { flush(); out.push(`<code data-s="${base + i + 1}">${esc(m[1])}</code>`); i += m[0].length; textStart = i; continue; }
+    const mk = rest.startsWith('***') ? '***' : rest.startsWith('**') ? '**' : rest.startsWith('__') ? '__' : (rest[0] === '*' || rest[0] === '_') ? rest[0] : null;
+    if (mk) {
+      const top = stack[stack.length - 1];
+      const prev = src[i - 1] || ' ', next = src[i + mk.length] || ' ';
+      if (top === mk && !/\s/.test(prev)) { flush(); out.push(mk === '***' ? '</em></strong>' : mk.length === 2 ? '</strong>' : '</em>'); stack.pop(); i += mk.length; textStart = i; continue; }
+      if (!/\s/.test(next) && src.indexOf(mk, i + mk.length) > -1 && !(mk[0] === '_' && /\w/.test(prev))) { flush(); out.push(mk === '***' ? '<strong><em>' : mk.length === 2 ? '<strong>' : '<em>'); stack.push(mk); i += mk.length; textStart = i; continue; }
+    }
+    if (!text) textStart = i;
+    text += src[i]; i++;
+  }
+  flush();
+  while (stack.length) { const mk = stack.pop(); out.push(mk === '***' ? '</em></strong>' : mk.length === 2 ? '</strong>' : '</em>'); }
+  return out.join('');
+}
+function bookBlocks(doc) {
+  const text = doc.content, blocks = [];
+  const lines = text.split('\n'); let pos = 0, para = null;
+  const endPara = () => { if (para) { blocks.push(para); para = null; } };
+  for (const line of lines) {
+    const from = pos, to = pos + line.length; pos = to + 1;
+    if (!line.trim()) { endPara(); continue; }
+    let m;
+    if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) { endPara(); blocks.push({ type: 'h', level: m[1].length, from, to, inner: from + m[1].length + 1, text: m[2] }); continue; }
+    if (/^\s*(\*\s*\*\s*\*|-{3,}|_{3,}|⁂)\s*$/.test(line)) { endPara(); blocks.push({ type: 'break', from, to }); continue; }
+    const q = /^>\s?/.exec(line), li = /^\s*[-*+]\s+/.exec(line);
+    const type = q ? 'quote' : li ? 'li' : 'p';
+    const prefix = q ? q[0].length : li ? li[0].length : 0;
+    if (type === 'li') { endPara(); blocks.push({ type, from, to, lines: [{ from, inner: from + prefix, text: line.slice(prefix) }] }); continue; }
+    if (para && para.type === type) { para.to = to; para.lines.push({ from, inner: from + prefix, text: line.slice(prefix) }); continue; }
+    endPara(); para = { type, from, to, lines: [{ from, inner: from + prefix, text: line.slice(prefix) }] };
+  }
+  endPara();
+  return blocks;
+}
+function renderBookDoc(doc, chapterTitle) {
+  let html = '', afterHeading = true;
+  if (chapterTitle) { html += `<h1 class="bk-chapter" data-doc="${doc.id}">${esc(chapterTitle)}</h1>`; afterHeading = true; }
+  for (const b of bookBlocks(doc)) {
+    const attrs = `data-doc="${doc.id}" data-from="${b.from}" data-to="${b.to}"`;
+    if (b.type === 'h') { html += `<h${Math.min(b.level + 1, 4)} class="bk-h bk-h${b.level}" ${attrs}>${inlineRuns(b.text, b.inner)}</h${Math.min(b.level + 1, 4)}>`; afterHeading = true; continue; }
+    if (b.type === 'break') { html += `<div class="bk-break" ${attrs}>⁂</div>`; afterHeading = true; continue; }
+    const body = b.lines.map((l) => inlineRuns(l.text, l.inner)).join(' ');
+    if (b.type === 'quote') { html += `<blockquote ${attrs}>${body}</blockquote>`; continue; }
+    if (b.type === 'li') { html += `<p class="bk-li" ${attrs}>${body}</p>`; continue; }
+    html += `<p class="${afterHeading ? 'bk-first' : ''}" ${attrs}>${body}</p>`; afterHeading = false;
+  }
+  return html;
+}
+function renderBook() {
+  const page = $('#bookpage'); if (!page) return;
+  const scrollTop = $('#bookscroll').scrollTop;
+  let html = '';
+  if (B.scope === 'doc' || cur.kind === 'wiki') html = renderBookDoc(cur);
+  else {
+    html = `<div class="bk-title">${esc(P.title)}</div>`;
+    for (const ch of children(P, null, 'chapter')) {
+      html += `<h1 class="bk-chapter">${esc(ch.title)}</h1>`;
+      if (ch.content.trim()) html += renderBookDoc(ch);
+      children(P, ch.id, 'scene').forEach((sc, i) => { if (i) html += '<div class="bk-break">⁂</div>'; html += renderBookDoc(sc); });
+    }
+    for (const sc of children(P, null, 'scene')) html += renderBookDoc(sc);
+  }
+  page.innerHTML = html || '<p class="bk-first"><em>Nothing written yet.</em></p>';
+  const ov = $('#book');
+  ov.dataset.mode = B.mode; ov.dataset.size = B.size; ov.dataset.spacing = B.spacing;
+  ov.classList.toggle('justify', B.justify); ov.classList.toggle('dropcap', B.dropcap);
+  page.style.fontFamily = BOOK_FONTS[B.font].css;
+  const w = words(B.scope === 'doc' ? cur.content : manuscriptDocs(P).map((d) => d.content).join('\n'));
+  $('#bookinfo').textContent = `${w.toLocaleString()} words · about ${Math.max(1, Math.round(w / 275))} printed page${Math.round(w / 275) === 1 ? '' : 's'}`;
+  syncBookControls();
+  $('#bookscroll').scrollTop = scrollTop;
+}
+function syncBookControls() {
+  document.querySelectorAll('#book [data-bk]').forEach((el) => {
+    const [k, v] = el.dataset.bk.split(':');
+    el.classList.toggle('on', v === undefined ? !!B[k] : String(B[k]) === v);
+  });
+  $('#bkfont').value = B.font; $('#bkpage').value = B.page;
+}
+function openBook() {
+  if (!cur) return;
+  $('#book').classList.add('show'); renderBook(); $('#bookscroll').scrollTop = 0;
+}
+function closeBook() { $('#book').classList.remove('show'); hideBookTools(); view.focus(); }
+
+// selection in the preview -> source ranges
+function srcOffset(node, offset) {
+  const el = node.nodeType === 3 ? node.parentElement : node;
+  const run = el.closest('[data-s]');
+  if (!run) return null;
+  return { doc: run.closest('[data-doc]')?.dataset.doc, pos: +run.dataset.s + (node.nodeType === 3 ? offset : 0) };
+}
+function bookSelection() {
+  const sel = window.getSelection();
+  if (!sel.rangeCount || sel.isCollapsed) return null;
+  const r = sel.getRangeAt(0);
+  if (!$('#bookpage').contains(r.commonAncestorContainer)) return null;
+  const a = srcOffset(r.startContainer, r.startOffset), b = srcOffset(r.endContainer, r.endOffset);
+  const blocks = [...$('#bookpage').querySelectorAll('[data-from]')].filter((el) => r.intersectsNode(el));
+  return { a, b, range: r, blocks: blocks.map((el) => ({ doc: el.dataset.doc, from: +el.dataset.from, to: +el.dataset.to, el })) };
+}
+function editDoc(docId, changes) {
+  const d = P.docs[docId]; if (!d) return;
+  changes.sort((x, y) => y.from - x.from);
+  if (cur && d.id === cur.id) view.dispatch({ changes, userEvent: 'input.format' });
+  else { let t = d.content; for (const c of changes) t = t.slice(0, c.from) + (c.insert || '') + t.slice(c.to); d.content = t; persist(); }
+}
+function setBlockType(kind) {
+  const s = bookSelection() || lastBookSel; if (!s || !s.blocks.length) return;
+  const byDoc = {};
+  for (const b of s.blocks) {
+    const d = P.docs[b.doc]; const text = d.content;
+    let pos = b.from;
+    while (pos <= b.to) {
+      const end = text.indexOf('\n', pos) === -1 ? text.length : Math.min(text.indexOf('\n', pos), text.length);
+      const line = text.slice(pos, end);
+      if (line.trim()) {
+        const prefix = (/^(#{1,6}\s+|>\s?|\s*[-*+]\s+)/.exec(line) || [''])[0];
+        const want = kind === 'p' ? '' : kind === 'quote' ? '> ' : kind === 'li' ? '- ' : '#'.repeat(+kind.slice(1)) + ' ';
+        if (prefix !== want) (byDoc[b.doc] = byDoc[b.doc] || []).push({ from: pos, to: pos + prefix.length, insert: want });
+      }
+      pos = end + 1;
+    }
+  }
+  for (const [docId, ch] of Object.entries(byDoc)) editDoc(docId, ch);
+  afterBookEdit();
+}
+function toggleInline(mk) {
+  const s = bookSelection() || lastBookSel;
+  if (!s || !s.a || !s.b || s.a.doc !== s.b.doc) return toast('Select text within one paragraph to format it');
+  const d = P.docs[s.a.doc]; let from = Math.min(s.a.pos, s.b.pos), to = Math.max(s.a.pos, s.b.pos);
+  const t = d.content;
+  while (from < to && /\s/.test(t[from])) from++;
+  while (to > from && /\s/.test(t[to - 1])) to--;
+  if (from >= to) return;
+  const L = mk.length;
+  const wrapped = (f, e) => t.slice(f - L, f) === mk && t.slice(e, e + L) === mk && (mk !== '*' || (t[f - L - 1] !== '*' && t[e + L] !== '*'));
+  if (wrapped(from, to)) editDoc(d.id, [{ from: from - L, to: from, insert: '' }, { from: to, to: to + L, insert: '' }]);
+  else {
+    const inner = t.slice(from, to);
+    const cleaned = mk === '**' ? inner.replace(/\*\*/g, '') : inner.replace(/(?<!\*)\*(?!\*)/g, '');
+    editDoc(d.id, [{ from, to, insert: mk + cleaned + mk }]);
+  }
+  afterBookEdit();
+}
+function clearInline() {
+  const s = bookSelection() || lastBookSel; if (!s || !s.blocks.length) return;
+  const byDoc = {};
+  for (const b of s.blocks) {
+    const d = P.docs[b.doc], seg = d.content.slice(b.from, b.to);
+    const cleaned = seg.replace(/(\*\*\*|\*\*|__|(?<![\w*])\*(?!\s)|(?<![\w*])_(?!\s))/g, (m) => m).replace(/\*\*\*|\*\*|__/g, '').replace(/(?<![\w])\*(?=\S)|(?<=\S)\*(?![\w])/g, '').replace(/(?<![\w])_(?=\S)|(?<=\S)_(?![\w])/g, '');
+    if (cleaned !== seg) (byDoc[b.doc] = byDoc[b.doc] || []).push({ from: b.from, to: b.to, insert: cleaned });
+  }
+  for (const [docId, ch] of Object.entries(byDoc)) editDoc(docId, ch);
+  afterBookEdit();
+}
+function insertBreak() {
+  const s = bookSelection() || lastBookSel; if (!s || !s.blocks.length) return;
+  const b = s.blocks[s.blocks.length - 1];
+  editDoc(b.doc, [{ from: b.to, to: b.to, insert: '\n\n* * *' }]);
+  afterBookEdit();
+}
+let lastBookSel = null;
+function afterBookEdit() { lastBookSel = null; hideBookTools(); window.getSelection().removeAllRanges(); renderBook(); persist(); renderTree(); }
+function showBookTools() {
+  const s = bookSelection(); if (!s) return hideBookTools();
+  lastBookSel = s;
+  const rect = s.range.getBoundingClientRect(), tb = $('#booktools');
+  const el = s.blocks[0]?.el; const tag = el ? el.tagName : 'P';
+  const cur = el ? (el.classList.contains('bk-h1') ? 'h1' : el.classList.contains('bk-h2') ? 'h2' : el.classList.contains('bk-h3') ? 'h3' : tag === 'BLOCKQUOTE' ? 'quote' : el.classList.contains('bk-li') ? 'li' : 'p') : 'p';
+  tb.querySelectorAll('[data-fmt]').forEach((b) => b.classList.toggle('on', b.dataset.fmt === cur));
+  tb.classList.add('show');
+  const w = tb.offsetWidth;
+  tb.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left + rect.width / 2 - w / 2)) + 'px';
+  const above = rect.top - tb.offsetHeight - 10;
+  tb.style.top = Math.max(56, Math.min(window.innerHeight - tb.offsetHeight - 8, above > 56 ? above : rect.bottom + 10)) + 'px';
+}
+function hideBookTools() { $('#booktools')?.classList.remove('show'); }
+function bookClick(e) {
+  const b = e.target.closest('[data-bk],[data-fmt],[data-inl],[data-bkact]'); if (!b) return;
+  if (b.dataset.bk) {
+    const [k, v] = b.dataset.bk.split(':');
+    B[k] = v === undefined ? !B[k] : v; saveBook(); renderBook(); return;
+  }
+  if (b.dataset.fmt) return setBlockType(b.dataset.fmt);
+  if (b.dataset.inl === 'b') return toggleInline('**');
+  if (b.dataset.inl === 'i') return toggleInline('*');
+  if (b.dataset.inl === 'clear') return clearInline();
+  if (b.dataset.bkact === 'break') return insertBreak();
+  if (b.dataset.bkact === 'close') return closeBook();
+  if (b.dataset.bkact === 'pdf') return exportPdf();
+  if (b.dataset.bkact === 'html') return exportHtml();
+  if (b.dataset.bkact === 'md') return exportMd();
+  if (b.dataset.bkact === 'txt') return exportTxt();
+}
+
+// ---------- export ----------
+const PAGE_SIZES = { bformat: { label: 'Paperback (B-format)', size: '129mm 198mm', margin: '17mm 15mm 19mm' }, a5: { label: 'A5', size: 'A5', margin: '18mm 16mm 20mm' }, a4: { label: 'A4', size: 'A4', margin: '25mm 25mm 28mm' } };
+function exportName() { return (B.scope === 'doc' ? cur.title : P.title).replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Folio'; }
+function exportPdf() {
+  hideBookTools(); window.getSelection().removeAllRanges();
+  const pg = PAGE_SIZES[B.page] || PAGE_SIZES.bformat;
+  $('#pagestyle').textContent = `@page{size:${pg.size};margin:${pg.margin}}`;
+  const t = document.title; document.title = exportName();
+  document.body.classList.add('printing');
+  setTimeout(() => { window.print(); document.body.classList.remove('printing'); document.title = t; }, 50);
+}
+async function exportHtml() {
+  const css = [...document.querySelectorAll('style')].map((x) => x.textContent).join('\n');
+  const bookCss = css.split('\n').filter((l) => /#book|#bookpage|@font-face/.test(l)).join('\n');
+  let fonts = '';
+  for (const m of bookCss.matchAll(/url\((fonts\/[^)]+)\)/g)) {
+    try {
+      const buf = await (await fetch(m[1])).arrayBuffer();
+      let bin = ''; const bytes = new Uint8Array(buf); for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      fonts += `@font-face{font-family:${JSON.stringify(m[1].includes('eb-garamond') ? 'EB Garamond' : m[1].includes('baskerville') ? 'Libre Baskerville' : 'Crimson Pro')};src:url(data:font/woff2;base64,${btoa(bin)}) format('woff2');font-weight:${(/-(\d00)-/.exec(m[1]) || [, 400])[1]};font-style:${m[1].includes('italic') ? 'italic' : 'normal'}}\n`;
+    } catch {}
+  }
+  const ov = $('#book');
+  const html = `<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(exportName())}</title><style>${fonts}${bookCss.replace(/@font-face[^}]*}/g, '')}
+body{margin:0} #book{display:block;position:static} #bookscroll{overflow:visible}</style></head>
+<body><div id="book" class="show ${ov.className.replace('show', '')}" data-mode="${B.mode}" data-size="${B.size}" data-spacing="${B.spacing}"><div id="bookscroll"><article id="bookpage" lang="en-GB" style="font-family:${esc(BOOK_FONTS[B.font].css)}">${$('#bookpage').innerHTML}</article></div></div></body></html>`;
+  download(exportName() + '.html', html, 'text/html');
+}
+function exportMd() { download(exportName() + '.md', B.scope === 'doc' ? cur.content : compileManuscript()); }
+function exportTxt() { download(exportName() + '.txt', $('#bookpage').innerText.replace(/\n{3,}/g, '\n\n'), 'text/plain'); }
+
 // ---------- focus ----------
 function toggleFocus() { document.body.classList.toggle('focus'); view.focus(); }
 
@@ -1277,6 +1537,12 @@ async function boot() {
   $('#checkstate').addEventListener('click', () => { openLintPanel(view); });
   $('#btn-focus').addEventListener('click', toggleFocus);
   $('#btn-draft').addEventListener('click', saveDraftPrompt);
+  $('#btn-review').addEventListener('click', openBook);
+  $('#book').addEventListener('click', bookClick);
+  $('#booktools').addEventListener('mousedown', (e) => { e.preventDefault(); bookClick(e); });
+  $('#bkfont').addEventListener('change', (e) => { B.font = e.target.value; saveBook(); renderBook(); });
+  $('#bkpage').addEventListener('change', (e) => { B.page = e.target.value; saveBook(); });
+  document.addEventListener('selectionchange', () => { if ($('#book').classList.contains('show')) { clearTimeout(showBookTools._t); showBookTools._t = setTimeout(showBookTools, 120); } });
   $('#modal').addEventListener('click', (e) => {
     if (e.target.id === 'modal' || e.target.closest('[data-close]')) return closeModal();
     const a = e.target.closest('[data-act2]')?.dataset.act2;
@@ -1285,7 +1551,7 @@ async function boot() {
     if (a === 'import') importFiles();
     if (a === 'test-conn') testConnection();
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if ($('#modal').classList.contains('show')) closeModal(); else if (pendingLink) hideLinkPrompt(); else if (selectedEntity) selectEntity(null); else document.body.classList.remove('focus'); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if ($('#modal').classList.contains('show')) closeModal(); else if ($('#book').classList.contains('show')) closeBook(); else if (pendingLink) hideLinkPrompt(); else if (selectedEntity) selectEntity(null); else document.body.classList.remove('focus'); } });
   view.dom.addEventListener('keyup', renderStatus);
   view.dom.addEventListener('mouseup', renderStatus);
   window.addEventListener('beforeunload', () => { if (P) DB.put(P); });
