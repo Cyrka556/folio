@@ -61,6 +61,18 @@ if ((S.v || 0) < 2) Object.assign(S, { liveProvider: defaults.liveProvider, live
 if ((S.v || 0) < 3) Object.assign(S, { v: 3, reviewOnPause: false, delay: 8, spellcheck: true, words: S.words || [] });
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
+// ---------- model catalogue (relative cost and speed, 1-5) ----------
+const MODELS = [
+  { id: '@cf/google/gemma-4-26b-a4b-it', provider: 'workers-ai', name: 'Gemma 4 26B', cost: 1, speed: 5, quality: 3, note: 'Open model on Cloudflare. Fast; covered by the free daily allowance.' },
+  { id: '@cf/zai-org/glm-4.7-flash', provider: 'workers-ai', name: 'GLM 4.7 Flash', cost: 1, speed: 5, quality: 3, note: 'Open model on Cloudflare. Fast alternative to Gemma.' },
+  { id: '@cf/nvidia/nemotron-3-120b-a12b', provider: 'workers-ai', name: 'Nemotron 3 120B', cost: 2, speed: 3, quality: 4, note: 'Larger open model on Cloudflare. Uses the free allowance faster.' },
+  { id: 'claude-haiku-5-5', provider: 'claude', name: 'Claude Haiku 5.5', cost: 2, speed: 5, quality: 4, note: 'Fast and cheap Claude model. Billed per use.' },
+  { id: 'claude-sonnet-5-5', provider: 'claude', name: 'Claude Sonnet 5.5', cost: 3, speed: 4, quality: 5, note: 'Strong all-rounder; the recommended serious reviewer.' },
+  { id: 'claude-opus-5-5', provider: 'claude', name: 'Claude Opus 5.5', cost: 5, speed: 2, quality: 5, note: 'The most capable and most expensive. Best kept for occasional deep reviews.' },
+];
+const dots = (n) => '●'.repeat(n) + '○'.repeat(5 - n);
+const modelInfo = (id) => MODELS.find((m) => m.id === id) || { id, provider: id.startsWith('@cf/') ? 'workers-ai' : 'claude', name: id, cost: 0, speed: 0, quality: 0, note: 'Custom model' };
+
 // ---------- themes ----------
 const THEMES = {
   slate: {
@@ -271,7 +283,7 @@ async function syncAll() {
 }
 
 // ---------- local spelling, grammar and punctuation (Harper, no AI) ----------
-const HARPER = 'https://cdn.jsdelivr.net/npm/harper.js@3.2.0/dist/';
+const HARPER = new URL('harper/', location.href).href;
 let harper = null, harperState = 'off';
 async function loadHarper() {
   if (harper || harperState === 'loading') return harper;
@@ -836,7 +848,7 @@ function showSuggestion(id) {
 const TYPE_LABEL = { tense: 'Tense', word: 'Word choice', phrasing: 'Phrasing', grammar: 'Grammar', consistency: 'Consistency', question: 'Question' };
 function renderCowriter() {
   if (!connected()) {
-    $('#panel').innerHTML = `<p class="hint">The co-writer reviews the paragraph you're working on whenever you pause, and suggests fixes for tense, word choice and phrasing, or asks a question.</p><button class="primary wide" data-act="settings">Connect the co-writer</button>`;
+    $('#panel').innerHTML = `<p class="hint">Spelling and grammar checks already run on this device. Connect the co-writer to have an AI read each paragraph when you finish it, suggesting improvements to tense, word choice and phrasing, or asking a question.</p><button class="primary wide" data-act="settings">Connect the co-writer</button>`;
     return;
   }
   const ordered = [...suggestions].sort((a, b) => (liveRange(a.id)?.from ?? 0) - (liveRange(b.id)?.from ?? 0));
@@ -905,13 +917,11 @@ function openSettings() {
     <label>Worker URL <input id="s-worker" value="${esc(S.workerUrl)}" placeholder="https://folio-claude.yourname.workers.dev"></label>
     <label>Worker token <input id="s-token" type="password" value="${esc(S.workerToken)}" placeholder="your FOLIO_TOKEN"></label>
     <label>Claude API key (only if not using the Worker) <input id="s-key" type="password" value="${esc(S.apiKey)}" placeholder="sk-ant-…"></label>
-    <h4>Live co-writing (constant, as you write)</h4>
-    <label>Provider <select id="s-livep">${opt('workers-ai', S.liveProvider, 'Cloudflare Workers AI (free allowance)')}${opt('claude', S.liveProvider, 'Claude')}</select></label>
-    <label>Model <input id="s-live" value="${esc(S.liveModel)}"></label>
+    <h4>Live co-writing (each finished paragraph)</h4>
+    ${modelPicker('s-livem', S.liveModel)}
     <h4>Serious review (whole document and Ask)</h4>
-    <label>Provider <select id="s-deepp">${opt('claude', S.deepProvider, 'Claude')}${opt('workers-ai', S.deepProvider, 'Cloudflare Workers AI')}</select></label>
-    <label>Model <input id="s-deep" value="${esc(S.deepModel)}"></label>
-    <p class="hint">Workers AI models on the free plan include @cf/google/gemma-4-26b-a4b-it (default, fast), @cf/zai-org/glm-4.7-flash and @cf/nvidia/nemotron-3-120b-a12b (bigger, slower). Claude models: claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5.</p>
+    ${modelPicker('s-deepm', S.deepModel)}
+    <p class="hint">Cost ● is relative: one dot is the cheapest. Cloudflare models use your free daily allowance first; Claude models are billed per use.</p>
     <h4>Checks</h4>
     <label class="chk"><input id="s-spell" type="checkbox" ${S.spellcheck ? 'checked' : ''}> Spelling, grammar and punctuation (runs on this device, British English, no AI)</label>
     <label class="chk"><input id="s-auto" type="checkbox" ${S.autoReview ? 'checked' : ''}> AI co-writer reviews each paragraph when I finish it (press Enter)</label>
@@ -922,18 +932,13 @@ function openSettings() {
     <div class="btnrow"><button data-act2="export-ms">Export manuscript (.md)</button><button data-act2="export-json">Back up project</button><button data-act2="import">Import .md or backup</button></div>
   </div>`);
   const live = () => {
-    for (const [ps, ms, cf, cl] of [['#s-livep', '#s-live', '@cf/google/gemma-4-26b-a4b-it', 'claude-haiku-5-5'], ['#s-deepp', '#s-deep', '@cf/nvidia/nemotron-3-120b-a12b', 'claude-sonnet-5-5']]) {
-      const isCf = $(ps).value === 'workers-ai', m = $(ms).value.trim();
-      if (isCf && !m.startsWith('@cf/')) $(ms).value = cf;
-      if (!isCf && m.startsWith('@cf/')) $(ms).value = cl;
-    }
+    for (const id of ['s-livem', 's-deepm']) $('#' + id + '-info').innerHTML = modelBlurb($('#' + id).value);
     Object.assign(S, {
       theme: $('#s-theme').value, mode: $('#s-mode').value, font: $('#s-font').value,
       fontSize: +$('#s-size').value || 17, width: +$('#s-width').value || 76,
       workerUrl: $('#s-worker').value.trim(), workerToken: $('#s-token').value.trim(), apiKey: $('#s-key').value.trim(),
-      liveProvider: $('#s-livep').value, deepProvider: $('#s-deepp').value,
-      liveModel: $('#s-live').value.trim() || ($('#s-livep').value === 'workers-ai' ? '@cf/google/gemma-4-26b-a4b-it' : 'claude-haiku-5-5'),
-      deepModel: $('#s-deep').value.trim() || ($('#s-deepp').value === 'workers-ai' ? '@cf/nvidia/nemotron-3-120b-a12b' : 'claude-sonnet-5-5'),
+      liveModel: $('#s-livem').value, liveProvider: modelInfo($('#s-livem').value).provider,
+      deepModel: $('#s-deepm').value, deepProvider: modelInfo($('#s-deepm').value).provider,
       autoReview: $('#s-auto').checked, reviewOnPause: $('#s-pause').checked, delay: Math.max(2, +$('#s-delay').value || 8),
       spellcheck: $('#s-spell').checked, words: $('#s-words').value.split(',').map((w) => w.trim()).filter(Boolean),
     });
@@ -945,6 +950,17 @@ function openSettings() {
   };
   $('#modal .form').addEventListener('input', live);
   $('#modal .form').addEventListener('change', live);
+}
+
+function modelBlurb(id) {
+  const m = modelInfo(id);
+  return `<span class="mstat">Cost <b>${dots(m.cost)}</b> · Speed <b>${dots(m.speed)}</b> · Quality <b>${dots(m.quality)}</b></span><br>${esc(m.note)}`;
+}
+function modelPicker(elId, current) {
+  const group = (prov, label) => `<optgroup label="${label}">${MODELS.filter((m) => m.provider === prov).map((m) =>
+    `<option value="${m.id}" ${m.id === current ? 'selected' : ''}>${esc(m.name)}  ·  cost ${dots(m.cost)}</option>`).join('')}</optgroup>`;
+  const custom = MODELS.some((m) => m.id === current) ? '' : `<option value="${esc(current)}" selected>${esc(current)} (custom)</option>`;
+  return `<select id="${elId}" class="mpick">${custom}${group('workers-ai', 'Cloudflare Workers AI (free allowance)')}${group('claude', 'Claude (billed per use)')}</select><p class="hint minfo" id="${elId}-info">${modelBlurb(current)}</p>`;
 }
 
 function compileManuscript() {
