@@ -481,6 +481,24 @@ function renderWikiCard() {
   el.classList.add('show');
 }
 
+// ---------- alias list editor ----------
+function renderAliases() {
+  $('#aliaslist').innerHTML = (cur.aliases || []).map((a, i) => `<span class="atag">${esc(a)}<button data-rm="${i}" title="Remove">×</button></span>`).join('');
+}
+function aliasesChanged() {
+  persist(); renderAliases();
+  if (selectedEntity) selectEntity(selectedEntity, true);
+  forceLinting(view);
+}
+function addAlias(v) {
+  const name = v.replace(/,/g, ' ').trim(); if (!name || !cur || cur.kind !== 'wiki') return;
+  const clash = entityByName(name);
+  if (clash && clash.id !== cur.id) return toast(`"${name}" already belongs to ${clash.title}`);
+  if (namesOf(cur).some((x) => x.toLowerCase() === name.toLowerCase())) return;
+  cur.aliases = [...(cur.aliases || []), name]; aliasesChanged();
+}
+function removeAlias(i) { cur.aliases = (cur.aliases || []).filter((_, j) => j !== i); aliasesChanged(); }
+
 // ---------- new [[links]] become wiki entries ----------
 const dismissedLinks = new Set();
 let linkTimer = null, pendingLink = null;
@@ -659,7 +677,7 @@ function loadDoc(doc) {
   $('#dockind').textContent = doc.kind === 'wiki' ? doc.category : doc.kind === 'chapter' ? 'Chapter notes' : 'Scene';
   hideLinkPrompt();
   const wb = $('#wikibar'); wb.classList.toggle('show', doc.kind === 'wiki');
-  if (doc.kind === 'wiki') $('#aliases').value = (doc.aliases || []).join(', ');
+  if (doc.kind === 'wiki') renderAliases();
   if (selectedEntity && !P.docs[selectedEntity.id]) selectedEntity = null;
   if (selectedEntity) view.dispatch({ effects: setEntity.of(selectedEntity.id) });
   renderWikiCard();
@@ -1257,7 +1275,12 @@ async function boot() {
   $('#doctitle').addEventListener('input', (e) => { cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
   $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
   $('#btn-settings').addEventListener('click', openSettings);
-  $('#aliases').addEventListener('input', (e) => { cur.aliases = e.target.value.split(',').map((x) => x.trim()).filter(Boolean); persist(); if (selectedEntity) selectEntity(selectedEntity, true); forceLinting(view); });
+  $('#aliasadd').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab' && e.target.value.trim()) { e.preventDefault(); addAlias(e.target.value); e.target.value = ''; }
+    else if (e.key === 'Backspace' && !e.target.value && (cur.aliases || []).length) { removeAlias(cur.aliases.length - 1); }
+  });
+  $('#aliasadd').addEventListener('blur', (e) => { if (e.target.value.trim()) { addAlias(e.target.value); e.target.value = ''; } });
+  $('#aliaslist').addEventListener('click', (e) => { const b = e.target.closest('[data-rm]'); if (b) removeAlias(+b.dataset.rm); });
   $('#linkprompt').addEventListener('click', linkPromptClick);
   $('#linkprompt').addEventListener('change', (e) => { if (e.target.id === 'lpalias') linkAliasPicked(e); });
   $('#wikicard').addEventListener('click', (e) => {
