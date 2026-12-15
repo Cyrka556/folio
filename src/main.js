@@ -135,12 +135,137 @@ let rightTab = 'cowriter';
 function persist() {
   if (!P) return;
   clearTimeout(saveTimer);
+  delete P._seed;
   $('#savestate').textContent = 'Saving…';
   saveTimer = setTimeout(async () => {
     P.updated = Date.now();
     await DB.put(P);
     $('#savestate').textContent = 'Saved';
+    scheduleSync();
   }, 600);
+}
+
+// ---------- central sync (Cloudflare D1 via the Worker) ----------
+let syncTimer = null, syncing = false, applyingRemote = false;
+const syncOn = () => !!(S.workerUrl && S.workerToken);
+const strHash = (str) => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + str.length.toString(36); };
+const cleanDoc = (d) => { const o = {}; for (const k of Object.keys(d)) if (k[0] !== '_' && k !== 'updated') o[k] = d[k]; return o; };
+const hashDoc = (d) => strHash(JSON.stringify(cleanDoc(d)));
+const metaOf = (p) => ({ title: p.title, style: p.style, categories: p.categories, collapsed: p.collapsed || [], created: p.created });
+const hashMeta = (m) => strHash(JSON.stringify(m));
+function setSync(text) { const el = $('#syncstate'); if (el) el.textContent = text; }
+async function api(method, path, body) {
+  const res = await fetch(workerBase() + path, { method, headers: workerHeaders(), body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(data?.error?.message || `Sync failed (${res.status})`); e.status = res.status; throw e; }
+  return data;
+}
+function scheduleSync(ms = 2000) {
+  clearTimeout(syncTimer);
+  if (!syncOn() || !P) return;
+  syncTimer = setTimeout(() => pushProject(P).catch(syncError), ms);
+}
+function syncError(e) { setSync(e.status === 401 ? 'Sync: wrong token' : navigator.onLine ? 'Sync error: ' + e.message : 'Offline · saved on this device'); }
+
+async function pushProject(p) {
+  if (!syncOn()) return;
+  const st = p._sync || (p._sync = { hashes: {}, meta: '', lastSync: 0 });
+  const docs = [], hashes = {};
+  for (const d of Object.values(p.docs)) { const h = hashDoc(d); hashes[d.id] = h; if (st.hashes[d.id] !== h) docs.push(cleanDoc(d)); }
+  const deleted = Object.keys(st.hashes).filter((id) => !p.docs[id]);
+  const meta = metaOf(p), mh = hashMeta(meta);
+  if (!docs.length && !deleted.length && mh === st.meta && st.lastSync) { setSync('Synced'); return; }
+  setSync('Syncing…');
+  const r = await api('PUT', '/data/projects/' + p.id, { meta, docs, deleted });
+  for (const d of docs) st.hashes[d.id] = hashes[d.id];
+  for (const id of deleted) delete st.hashes[id];
+  st.meta = mh; st.lastSync = r.updated;
+  await DB.put(p);
+  setSync('Synced ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
+}
+
+function mergeRemote(p, remote) {
+  const st = p._sync || (p._sync = { hashes: {}, meta: '', lastSync: 0 });
+  let touchedCurrent = false;
+  const remoteIds = new Set();
+  for (const rd of remote.docs) {
+    remoteIds.add(rd.id);
+    const rclean = cleanDoc(rd), rh = hashDoc(rclean), local = p.docs[rd.id];
+    if (!local) { if (!(rd.id in st.hashes)) { p.docs[rd.id] = rclean; st.hashes[rd.id] = rh; } continue; }
+    const lh = hashDoc(local);
+    if (lh === rh) { st.hashes[rd.id] = rh; continue; }
+    const localChanged = st.hashes[rd.id] !== lh, remoteChanged = st.hashes[rd.id] !== rh;
+    if (remoteChanged && !localChanged) {
+      for (const k of Object.keys(local)) if (k[0] !== '_') delete local[k];
+      Object.assign(local, rclean); st.hashes[rd.id] = rh;
+      if (cur === local) touchedCurrent = true;
+    } else if (remoteChanged && localChanged) {
+      local.versions = local.versions || [];
+      local.versions.push({ id: uid(), name: 'From another device · ' + fmtDate(Date.now()), at: Date.now(), content: rclean.content });
+    }
+  }
+  for (const id of Object.keys(st.hashes)) {
+    if (!remoteIds.has(id) && p.docs[id] && hashDoc(p.docs[id]) === st.hashes[id]) {
+      if (cur && cur.id === id) cur = null;
+      delete p.docs[id]; delete st.hashes[id];
+    }
+  }
+  const rmh = hashMeta(remote.meta);
+  if (rmh !== st.meta && hashMeta(metaOf(p)) === st.meta) { Object.assign(p, remote.meta); st.meta = rmh; }
+  else if (!st.meta) st.meta = rmh === hashMeta(metaOf(p)) ? rmh : '';
+  return touchedCurrent;
+}
+
+async function pullProject(p) {
+  let remote;
+  try { remote = await api('GET', '/data/projects/' + p.id); }
+  catch (e) { if (e.status === 404) return false; throw e; }
+  const touched = mergeRemote(p, remote);
+  await DB.put(p);
+  if (p === P) {
+    if (!cur || !P.docs[cur.id]) { cur = null; loadDoc(firstDoc()); }
+    else if (touched && view.state.doc.toString() !== cur.content) {
+      applyingRemote = true;
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: cur.content } });
+      applyingRemote = false;
+      $('#doctitle').value = cur.title;
+    }
+    renderTree(); renderStatus(); renderProjectPicker();
+  }
+  return true;
+}
+
+async function syncAll() {
+  if (!syncOn() || syncing) return;
+  syncing = true; setSync('Syncing…');
+  try {
+    const { projects: remote } = await api('GET', '/data/projects');
+    const remoteIds = new Set(remote.map((r) => r.id));
+    const seeds = remote.length ? projects.filter((p) => p._seed && !remoteIds.has(p.id)) : [];
+    for (const r of remote) {
+      if (projects.some((p) => p.id === r.id)) continue;
+      const full = await api('GET', '/data/projects/' + r.id);
+      const p = { id: r.id, ...full.meta, docs: {}, sessionStart: { date: today(), words: null }, _sync: { hashes: {}, meta: '', lastSync: 0 } };
+      mergeRemote(p, full); p._sync.meta = hashMeta(full.meta); p._sync.lastSync = full.updated;
+      await DB.put(p); projects.push(p);
+    }
+    for (const sp of seeds) {
+      await DB.del(sp.id); projects = projects.filter((x) => x !== sp);
+      if (sp === P) { P = projects[0]; cur = null; S.lastProject = P.id; saveSettings(); loadDoc(firstDoc()); }
+    }
+    for (const p of [...projects]) {
+      if (!remoteIds.has(p.id) && p._sync?.lastSync && (p.updated || 0) <= p._sync.lastSync + 5000 && projects.length > 1) {
+        await DB.del(p.id); projects = projects.filter((x) => x !== p);
+        if (p === P) { P = projects[0]; cur = null; loadDoc(firstDoc()); }
+        continue;
+      }
+      if (remoteIds.has(p.id)) await pullProject(p);
+      await pushProject(p);
+    }
+    renderProjectPicker(); renderTree();
+    setSync('Synced ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
+  } catch (e) { syncError(e); }
+  finally { syncing = false; }
 }
 
 // ---------- editor ----------
@@ -253,6 +378,7 @@ function loadDoc(doc) {
 }
 
 function onEditorUpdate(u) {
+  if (u.docChanged && cur && applyingRemote) { cur.content = u.state.doc.toString(); renderStatus(); return; }
   if (u.docChanged && cur) {
     cur.content = u.state.doc.toString();
     autoVersion(cur);
@@ -720,8 +846,9 @@ function openSettings() {
       deepModel: $('#s-deep').value.trim() || ($('#s-deepp').value === 'workers-ai' ? '@cf/nvidia/nemotron-3-120b-a12b' : 'claude-sonnet-5-5'),
       autoReview: $('#s-auto').checked, delay: Math.max(1, +$('#s-delay').value || 5),
     });
-    P.style = $('#s-style').value; persist();
+    if (P.style !== $('#s-style').value) { P.style = $('#s-style').value; persist(); }
     saveSettings(); applyTheme(); renderRight();
+    clearTimeout(live._s); live._s = setTimeout(syncAll, 1500);
   };
   $('#modal .form').addEventListener('input', live);
   $('#modal .form').addEventListener('change', live);
@@ -745,7 +872,7 @@ function importFiles() {
       if (f.name.endsWith('.json')) {
         try {
           const p = JSON.parse(text); if (!p.docs) throw 0;
-          p.id = uid(); p.title += ' (imported)'; await DB.put(p); projects.push(p); await switchProject(p.id); toast('Project imported');
+          p.id = uid(); p.title += ' (imported)'; delete p._sync; await DB.put(p); projects.push(p); await switchProject(p.id); toast('Project imported');
         } catch { toast(`${f.name} isn't a Folio backup`); }
       } else {
         loadDoc(addDoc(P, { kind: 'scene', title: f.name.replace(/\.(md|markdown|txt)$/i, ''), content: text }));
@@ -776,7 +903,7 @@ async function projectPicked(v) {
     const t = prompt('Rename project', P.title); if (t) { P.title = t; persist(); }
   } else if (v === '__delete') {
     if (projects.length > 1 && confirm(`Delete "${P.title}" permanently? Back it up first if unsure.`)) {
-      await DB.del(P.id); projects = projects.filter((p) => p !== P); P = null; return switchProject(projects[0].id);
+      await DB.del(P.id); if (syncOn()) api('DELETE', '/data/projects/' + P.id).catch(syncError); projects = projects.filter((p) => p !== P); P = null; return switchProject(projects[0].id);
     } else if (projects.length === 1) toast("You can't delete your only project");
   } else return switchProject(v);
   renderProjectPicker();
@@ -790,7 +917,7 @@ async function boot() {
   applyTheme();
   await DB.open();
   projects = await DB.all();
-  if (!projects.length) { const p = seedProject(); await DB.put(p); projects = [p]; }
+  if (!projects.length) { const p = seedProject(); p._seed = true; await DB.put(p); projects = [p]; }
   P = projects.find((p) => p.id === S.lastProject) || projects[0];
   if (!P.sessionStart || P.sessionStart.date !== today() || P.sessionStart.words == null) P.sessionStart = { date: today(), words: projectWords(P) };
   makeEditor();
@@ -810,12 +937,17 @@ async function boot() {
     if (e.target.id === 'modal' || e.target.closest('[data-close]')) return closeModal();
     const a = e.target.closest('[data-act2]')?.dataset.act2;
     if (a === 'export-ms') download(`${P.title}.md`, compileManuscript());
-    if (a === 'export-json') download(`${P.title} backup ${today()}.json`, JSON.stringify(P, null, 1), 'application/json');
+    if (a === 'export-json') download(`${P.title} backup ${today()}.json`, JSON.stringify({ ...P, _sync: undefined }, null, 1), 'application/json');
     if (a === 'import') importFiles();
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); document.body.classList.remove('focus'); } });
   view.dom.addEventListener('keyup', renderStatus);
   view.dom.addEventListener('mouseup', renderStatus);
   window.addEventListener('beforeunload', () => { if (P) DB.put(P); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && syncOn() && P) pullProject(P).then(() => pushProject(P)).catch(syncError); });
+  setInterval(() => { if (document.visibilityState === 'visible' && syncOn() && P && !syncing) pullProject(P).then(() => pushProject(P)).catch(syncError); }, 60000);
+  window.addEventListener('online', () => syncAll());
+  setSync(syncOn() ? 'Syncing…' : 'Sync off');
+  syncAll();
 }
 boot();
