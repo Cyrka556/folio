@@ -51,14 +51,16 @@ aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line)}
 .row.wiki .t{font-size:13px}
 main{overflow:hidden;position:relative;display:flex;flex-direction:column}
 #editor{flex:1;min-height:0}
-#wikibar{display:none;align-items:center;gap:10px;padding:8px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
-#wikibar.show{display:flex;flex-wrap:wrap}#wikibar input{flex:1;min-width:180px;max-width:320px;padding:3px 8px}#aliaslist{display:contents}.atag{display:inline-flex;align-items:center;gap:4px;background:var(--sel);color:var(--fg);border-radius:12px;padding:2px 4px 2px 10px;font-size:12px}.atag button{border:none;padding:0 5px;border-radius:10px;color:var(--dim);font-size:13px;line-height:1}.atag button:hover{color:var(--fg);background:var(--panel2)}
-#wikicard{display:none;border-top:1px solid var(--line);max-height:48%;overflow:auto;padding:10px 12px 14px;background:var(--panel)}
-#wikicard.show{display:block}
+#wikibar{display:none;padding:8px 18px;max-height:30%;overflow:auto;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+#wikibar.show{display:block}#wikibar .wbtitle{margin-bottom:4px}#aliasadd{width:320px;padding:3px 8px;margin-top:4px}.arow{display:flex;align-items:center;gap:8px;margin:3px 0}.atag{display:inline-block;background:var(--sel);color:var(--fg);border-radius:12px;padding:2px 10px;font-size:12px;min-width:90px}.anote{flex:1;max-width:420px;padding:2px 8px;font-size:12px;background:transparent;border-color:transparent}.anote:hover,.anote:focus{border-color:var(--line);background:var(--panel2)}
+#wikicard{display:none;border-top:1px solid var(--line);flex:0 0 58%;min-height:0;flex-direction:column;background:var(--panel)}
+#wikicard.show{display:flex}
+#wikicard .wchead{padding:10px 12px 8px;border-bottom:1px solid var(--line)}
+#wikicard .wcbody{flex:1;overflow:auto;padding:4px 14px 18px;margin:0}
+.md h1,.md h2,.md h3{color:var(--heading);font-weight:600;margin:14px 0 4px;line-height:1.3}.md h1{font-size:17px}.md h2{font-size:15px}.md h3,.md h4{font-size:13px}.md p{margin:4px 0 8px;line-height:1.6}.md ul,.md ol{margin:4px 0 8px;padding-left:20px}.md blockquote{margin:6px 0;padding-left:10px;border-left:3px solid var(--line);color:var(--block)}.md code{font-family:ui-monospace,monospace;font-size:12px;background:var(--panel2);padding:1px 4px;border-radius:3px}.md hr{border:none;border-top:1px solid var(--line);margin:10px 0}.md em{color:var(--em)}
 .wchead{display:flex;align-items:center;gap:8px}.wchead b{flex:1;color:var(--heading)}
 .aka{font-size:12px;color:var(--dim);margin-top:3px}
-.wcbody{font-size:13px;margin-top:6px}.wcbody h5{margin:10px 0 2px;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);font-weight:600}
-.wcbody p{margin:2px 0 6px}.wcbody ul{margin:2px 0 6px;padding-left:18px}
+.wcbody{font-size:13px}
 .wl{color:var(--link);cursor:pointer;text-decoration:underline dotted}
 #editor{overflow:hidden}
 #editor .cm-editor{height:100%;outline:none}
@@ -136,7 +138,7 @@ body.focus .cm-gutters{opacity:.35}
     <button id="btn-settings" title="Settings">Settings</button>
   </header>
   <aside id="tree"></aside>
-  <main><div id="wikibar"><span>Also known as</span><span id="aliaslist"></span><input id="aliasadd" placeholder="Add a name and press Enter"></div><div id="editor"></div></main>
+  <main><div id="wikibar"><div class="wbtitle">Also known as</div><div id="aliaslist"></div><input id="aliasadd" placeholder="Add another name and press Enter"></div><div id="editor"></div></main>
   <aside id="right">
     <div id="tabs">
       <button data-tab="cowriter"><span id="cwdot" class="dot"></span>Co-writer</button>

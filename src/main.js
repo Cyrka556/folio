@@ -7,6 +7,7 @@ import { tags as t } from '@lezer/highlight';
 import { autocompletion } from '@codemirror/autocomplete';
 import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { diffWords } from 'diff';
+import { marked } from 'marked';
 import { linter, forceLinting, openLintPanel, diagnosticCount, lintKeymap } from '@codemirror/lint';
 
 // ---------- utilities ----------
@@ -399,7 +400,8 @@ const wikiLinkDeco = new MatchDecorator({
   decoration: (m) => Decoration.mark({ class: 'cm-wikilink', attributes: { 'data-wiki': m[1] } }),
 });
 // ---------- wiki entities: names, aliases, selection and highlighting ----------
-const namesOf = (d) => [d.title, ...(d.aliases || [])].map((n) => n.trim()).filter(Boolean);
+const aliasList = (d) => (d.aliases || []).map((a) => (typeof a === 'string' ? { name: a, note: '' } : { name: a.name || '', note: a.note || '' })).filter((a) => a.name.trim());
+const namesOf = (d) => [d.title, ...aliasList(d).map((a) => a.name)].map((n) => n.trim()).filter(Boolean);
 const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function wikiEntries() { return P ? Object.values(P.docs).filter((d) => d.kind === 'wiki') : []; }
 function entityByName(name) {
@@ -449,44 +451,25 @@ function selectEntity(d, force = false) {
   view.dispatch({ effects: setEntity.of(id) });
   renderWikiCard();
 }
+marked.setOptions({ gfm: true, breaks: true });
 function wikiMarkdown(md) {
-  const lines = md.split('\n'), keep = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (/^#{1,6}\s/.test(lines[i])) {
-      let j = i + 1; while (j < lines.length && !lines[j].trim()) j++;
-      if (j >= lines.length || /^#{1,6}\s/.test(lines[j])) continue;
-    }
-    keep.push(lines[i]);
-  }
-  const inline = (x) => esc(x).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\*([^*]+)\*/g, '<i>$1</i>')
-    .replace(/\[\[([^\]]+)\]\]/g, (m, n) => `<a class="wl" data-wiki="${n}">${n}</a>`);
-  const body = keep.join('\n').trim();
-  if (!body) return '';
-  return body.split(/\n{2,}/).map((block) => {
-    const h = /^(#{1,6})\s+(.*)/.exec(block);
-    if (h) return `<h5>${inline(h[2])}</h5>`;
-    if (/^[-*]\s/m.test(block)) return '<ul>' + block.split('\n').map((l) => `<li>${inline(l.replace(/^[-*]\s+/, ''))}</li>`).join('') + '</ul>';
-    return `<p>${block.split('\n').map(inline).join('<br>')}</p>`;
-  }).join('');
+  const linked = md.replace(/\[\[([^\]\n]+)\]\]/g, (m, n) => `<a class="wl" data-wiki="${esc(n)}">${esc(n)}</a>`);
+  return marked.parse(linked.replace(/<(?!\/?a\b)/g, '&lt;'));
 }
 function renderWikiCard() {
   const el = $('#wikicard'); const d = selectedEntity && P.docs[selectedEntity.id];
   if (!d) { el.classList.remove('show'); el.innerHTML = ''; return; }
-  const count = view.state.field(entityHits).deco.size;
-  const aka = (d.aliases || []).filter(Boolean);
   el.innerHTML = `<div class="wchead"><span class="chip">${esc(d.category)}</span><b>${esc(d.title)}</b><button class="link" data-act="wc-open">Open</button><button class="link" data-act="wc-close" title="Close (Esc)">×</button></div>
-    ${aka.length ? `<div class="aka">Also known as ${aka.map(esc).join(', ')}</div>` : ''}
-    <div class="aka">${count} mention${count === 1 ? '' : 's'} highlighted in this document</div>
-    <div class="wcbody">${wikiMarkdown(d.content) || '<p class="hint">No notes yet.</p>'}</div>`;
+    <div class="wcbody md">${d.content.trim() ? wikiMarkdown(d.content) : '<p class="hint">No notes yet.</p>'}</div>`;
   el.classList.add('show');
 }
 
 // ---------- alias list editor ----------
 function renderAliases() {
-  $('#aliaslist').innerHTML = (cur.aliases || []).map((a, i) => `<span class="atag">${esc(a)}<button data-rm="${i}" title="Remove">×</button></span>`).join('');
+  $('#aliaslist').innerHTML = aliasList(cur).map((a, i) => `<div class="arow"><span class="atag">${esc(a.name)}</span><input class="anote" data-i="${i}" value="${esc(a.note)}" placeholder="Note, e.g. Elvish name, what the locals call it"><button class="link" data-rm="${i}" title="Remove">×</button></div>`).join('');
 }
-function aliasesChanged() {
-  persist(); renderAliases();
+function aliasesChanged(rerender = true) {
+  persist(); if (rerender) renderAliases();
   if (selectedEntity) selectEntity(selectedEntity, true);
   forceLinting(view);
 }
@@ -495,9 +478,10 @@ function addAlias(v) {
   const clash = entityByName(name);
   if (clash && clash.id !== cur.id) return toast(`"${name}" already belongs to ${clash.title}`);
   if (namesOf(cur).some((x) => x.toLowerCase() === name.toLowerCase())) return;
-  cur.aliases = [...(cur.aliases || []), name]; aliasesChanged();
+  cur.aliases = [...aliasList(cur), { name, note: '' }]; aliasesChanged();
+  document.querySelector(`.anote[data-i="${cur.aliases.length - 1}"]`)?.focus();
 }
-function removeAlias(i) { cur.aliases = (cur.aliases || []).filter((_, j) => j !== i); aliasesChanged(); }
+function removeAlias(i) { cur.aliases = aliasList(cur).filter((_, j) => j !== i); aliasesChanged(); }
 
 // ---------- new [[links]] become wiki entries ----------
 const dismissedLinks = new Set();
@@ -546,7 +530,7 @@ function linkPromptClick(e) {
 }
 function linkAliasPicked(e) {
   const d = P.docs[e.target.value]; const name = pendingLink; if (!d || !name) return;
-  d.aliases = [...(d.aliases || []), name]; persist(); hideLinkPrompt(); forceLinting(view);
+  d.aliases = [...aliasList(d), { name, note: '' }]; persist(); hideLinkPrompt(); forceLinting(view);
   selectEntity(d, true); toast(`${name} is now another name for ${d.title}`); view.focus(); checkNewLink();
 }
 
@@ -953,7 +937,7 @@ function previousParagraph(from) {
 function wikiContext(text) {
   const lower = text.toLowerCase();
   return wikiEntries().filter((d) => mentionsAny(text, d))
-    .slice(0, 6).map((d) => `- ${d.title}${(d.aliases || []).length ? ' (also called ' + d.aliases.join(', ') + ')' : ''} [${d.category}]: ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+    .slice(0, 6).map((d) => `- ${d.title}${aliasList(d).length ? ' (also called ' + aliasList(d).map((a) => a.name + (a.note ? ' – ' + a.note : '')).join('; ') + ')' : ''} [${d.category}]: ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
 }
 
 const REVIEW_SYSTEM = (max) => `You are a quiet co-writer inside a prose editor, like a code assistant but for creative writing.
@@ -1276,11 +1260,12 @@ async function boot() {
   $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
   $('#btn-settings').addEventListener('click', openSettings);
   $('#aliasadd').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab' && e.target.value.trim()) { e.preventDefault(); addAlias(e.target.value); e.target.value = ''; }
-    else if (e.key === 'Backspace' && !e.target.value && (cur.aliases || []).length) { removeAlias(cur.aliases.length - 1); }
+    if (e.key === 'Enter' || e.key === ',' || e.key === 'Tab' && e.target.value.trim()) { e.preventDefault(); const v = e.target.value; e.target.value = ''; addAlias(v); }
+
   });
   $('#aliasadd').addEventListener('blur', (e) => { if (e.target.value.trim()) { addAlias(e.target.value); e.target.value = ''; } });
   $('#aliaslist').addEventListener('click', (e) => { const b = e.target.closest('[data-rm]'); if (b) removeAlias(+b.dataset.rm); });
+  $('#aliaslist').addEventListener('input', (e) => { const i = e.target.dataset.i; if (i == null) return; const list = aliasList(cur); list[+i].note = e.target.value; cur.aliases = list; aliasesChanged(false); });
   $('#linkprompt').addEventListener('click', linkPromptClick);
   $('#linkprompt').addEventListener('change', (e) => { if (e.target.id === 'lpalias') linkAliasPicked(e); });
   $('#wikicard').addEventListener('click', (e) => {
