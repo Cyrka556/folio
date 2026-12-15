@@ -325,7 +325,10 @@ async function harperSource(v) {
   const h = harper || await loadHarper();
   if (!h) return [];
   const text = v.state.doc.toString();
-  const lints = await h.lint(text, { language: 'markdown' });
+  await syncWikiWords(h);
+  // read [[Name]]'s as [[Name's]] so possessives after links aren't flagged (same length, so positions still line up)
+  const masked = text.replace(/\]\](['’]s)\b/g, (m, poss) => poss + ']]');
+  const lints = await h.lint(masked, { language: 'markdown' });
   const conv = charToUtf16(text);
   const out = [];
   for (const l of lints) {
@@ -353,6 +356,16 @@ async function harperSource(v) {
   }
   setTimeout(renderCheckState, 0);
   return out;
+}
+const importedWiki = new Set();
+async function syncWikiWords(h) {
+  if (!P) return;
+  const fresh = [];
+  for (const d of Object.values(P.docs)) {
+    if (d.kind !== 'wiki') continue;
+    for (const w of d.title.split(/[\s,.;:!?()"“”]+/)) if (w && !importedWiki.has(w)) { importedWiki.add(w); fresh.push(w); }
+  }
+  if (fresh.length) await h.importWords(fresh);
 }
 async function addWord(w) {
   w = w.trim(); if (!w || S.words.includes(w)) return;
