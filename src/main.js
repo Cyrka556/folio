@@ -1,5 +1,5 @@
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, Decoration, ViewPlugin, MatchDecorator } from '@codemirror/view';
-import { EditorState, StateField, StateEffect, Compartment } from '@codemirror/state';
+import { EditorState, EditorSelection, StateField, StateEffect, Compartment } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
@@ -459,6 +459,22 @@ const editorTheme = EditorView.theme({
   '.cm-diagnosticSource': { display: 'none' },
 });
 
+// typing a bracket, quote or Markdown mark with text selected wraps the selection instead of replacing it
+const WRAP = { '(': ['(', ')'], '[': ['[[', ']]'], '{': ['{', '}'], '"': ['"', '"'], "'": ["'", "'"], '“': ['“', '”'], '‘': ['‘', '’'], '*': ['*', '*'], '_': ['_', '_'], '`': ['`', '`'], '~': ['~~', '~~'] };
+const wrapSelection = EditorView.inputHandler.of((view, from, to, text) => {
+  const pair = WRAP[text];
+  const sel = view.state.selection;
+  if (!pair || sel.ranges.every((r) => r.empty)) return false;
+  view.dispatch(view.state.changeByRange((r) => {
+    if (r.empty) return { changes: { from: r.from, insert: text }, range: EditorSelection.cursor(r.from + text.length) };
+    return {
+      changes: [{ from: r.from, insert: pair[0] }, { from: r.to, insert: pair[1] }],
+      range: EditorSelection.range(r.from + pair[0].length, r.to + pair[0].length),
+    };
+  }), { userEvent: 'input.type' });
+  return true;
+});
+
 const editable = new Compartment();
 let view;
 function makeEditor() {
@@ -480,7 +496,7 @@ function baseExtensions() {
       { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
       ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...lintKeymap, indentWithTab,
     ]),
-    wikiLinks, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
+    wrapSelection, wikiLinks, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
     linter(harperSource, { delay: 500 }), nativeSpell.of(nativeSpellExt()),
     EditorView.updateListener.of(onEditorUpdate),
   ];
