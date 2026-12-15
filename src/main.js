@@ -911,6 +911,7 @@ async function callModel({ tier, system, user, maxTokens = 900, signal, json = f
       body: JSON.stringify({ model, system, user, max_tokens: maxTokens, json }) });
     data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || (res.status === 405 || res.status === 404 ? `The Worker URL doesn't point at folio-claude (${res.status}). Check it in Settings.` : `Workers AI request failed (${res.status})`));
+    if (!data.text && data.finish === 'length') throw new Error(`${modelInfo(model).name} ran out of room before answering. Try a smaller section or a different model.`);
     return data.text || '';
   }
   const body = JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] });
@@ -988,30 +989,56 @@ async function reviewDocument() {
   if (!canUse('deep')) { setTab('cowriter'); toast('Connect Claude in Settings first'); return; }
   const text = view.state.doc.toString();
   if (!text.trim()) return;
-  await runReview({ tier: 'deep', target: text, range: { from: 0, to: text.length }, prev: '', max: 12, maxTokens: 2500 });
+  // review long documents in sections of roughly 900 words so every reply stays small and complete
+  const chunks = []; let start = 0, wc = 0, pos = 0;
+  for (const para of text.split(/(\n\s*\n)/)) {
+    pos += para.length; wc += words(para);
+    if (wc >= 900) { chunks.push({ from: start, to: pos }); start = pos; wc = 0; }
+  }
+  if (start < text.length) chunks.push({ from: start, to: text.length });
+  await runReview({ tier: 'deep', chunks, max: 8, maxTokens: 3000 });
 }
 
-async function runReview({ tier, target, range, prev, max, maxTokens }) {
+function parseSuggestions(out, modelName) {
+  const t = (out || '').replace(/```(?:json)?/gi, '').trim();
+  if (!t) throw new Error(`${modelName} sent back an empty reply. Try again, or pick a different model in Settings.`);
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a < 0 || b <= a) {
+    if (/no (issues|suggestions)|looks good|nothing to/i.test(t)) return { suggestions: [] };
+    throw new Error(`${modelName} didn't reply in the expected format ("${t.slice(0, 80)}…"). Try again, or pick a different model.`);
+  }
+  try { return JSON.parse(t.slice(a, b + 1)); }
+  catch { throw new Error(`${modelName}'s reply was cut off or malformed. Try again, or pick a different model.`); }
+}
+
+async function runReview({ tier, target, range, prev, max, maxTokens, chunks }) {
   inflight?.abort();
   const ctrl = new AbortController(); inflight = ctrl;
   const docId = cur.id;
+  const modelName = modelInfo(S[tier + 'Model']).name;
+  const jobs = chunks ? chunks.map((c) => ({ range: c, target: view.state.doc.sliceString(c.from, c.to), prev: '' })) : [{ range, target, prev }];
   setCw('thinking');
   try {
-    const out = await callModel({ tier, system: REVIEW_SYSTEM(max), user: buildUser(target, prev), maxTokens, signal: ctrl.signal, json: true });
-    if (ctrl.signal.aborted || !cur || cur.id !== docId) return;
-    const json = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
-    const doc = view.state.doc;
     const found = [];
-    for (const s of (json.suggestions || []).slice(0, max)) {
-      if (!s.quote) continue;
-      let at = doc.sliceString(range.from, Math.min(range.to + 50, doc.length)).indexOf(s.quote);
-      at = at >= 0 ? at + range.from : doc.toString().indexOf(s.quote);
-      if (at < 0) continue;
-      if (found.some((f) => at < f.to && at + s.quote.length > f.from)) continue;
-      found.push({ id: uid(), type: ['tense', 'word', 'phrasing', 'grammar', 'consistency', 'question'].includes(s.type) ? s.type : 'phrasing', quote: s.quote, replacement: s.replacement ?? '', note: s.note || '', from: at, to: at + s.quote.length });
+    for (let j = 0; j < jobs.length; j++) {
+      const job = jobs[j];
+      if (jobs.length > 1) { cwStatus_msg = ''; $('#panel .cwstat') && ($('#panel .cwstat').textContent = `Reading section ${j + 1} of ${jobs.length}…`); }
+      const out = await callModel({ tier, system: REVIEW_SYSTEM(max), user: buildUser(job.target, job.prev), maxTokens, signal: ctrl.signal, json: true });
+      if (ctrl.signal.aborted || !cur || cur.id !== docId) return;
+      const json = parseSuggestions(out, modelName);
+      const doc = view.state.doc;
+      for (const s of (json.suggestions || []).slice(0, max)) {
+        if (!s || !s.quote) continue;
+        let at = doc.sliceString(job.range.from, Math.min(job.range.to + 50, doc.length)).indexOf(s.quote);
+        at = at >= 0 ? at + job.range.from : doc.toString().indexOf(s.quote);
+        if (at < 0) continue;
+        if (found.some((f) => at < f.to && at + s.quote.length > f.from)) continue;
+        found.push({ id: uid(), type: ['tense', 'word', 'phrasing', 'grammar', 'consistency', 'question'].includes(s.type) ? s.type : 'phrasing', quote: s.quote, replacement: s.replacement ?? '', note: s.note || '', from: at, to: at + s.quote.length });
+      }
     }
+    const span = { from: jobs[0].range.from, to: jobs[jobs.length - 1].range.to };
     // keep suggestions outside the reviewed range, replace those inside it
-    const keep = suggestions.filter((s) => { const r = liveRange(s.id); return r && (r.to < range.from || r.from > range.to); });
+    const keep = suggestions.filter((s) => { const r = liveRange(s.id); return r && (r.to < span.from || r.from > span.to); });
     suggestions = [...keep, ...found];
     pushDecorations();
     setCw(found.length ? 'idle' : 'clean');

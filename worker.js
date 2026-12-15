@@ -37,7 +37,7 @@ export default {
       if (typeof model !== 'string' || !model.startsWith('@cf/')) return json({ error: { message: 'Unknown Workers AI model' } }, 400);
       const input = {
         messages: [{ role: 'system', content: system || '' }, { role: 'user', content: user || '' }],
-        max_completion_tokens: Math.min(+max_tokens || 900, 4000),
+        max_completion_tokens: Math.min(+max_tokens || 900, 8000),
         temperature: 0.2,
       };
       let out;
@@ -49,7 +49,7 @@ export default {
       }
       let text = out?.choices?.[0]?.message?.content ?? out?.response ?? '';
       if (typeof text !== 'string') text = JSON.stringify(text);
-      return json({ text, usage: out?.usage || null });
+      return json({ text, finish: out?.choices?.[0]?.finish_reason || null, usage: out?.usage || null });
     }
 
     const upstream = await fetch('https://api.anthropic.com/v1/messages', {
