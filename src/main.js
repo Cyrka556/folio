@@ -722,7 +722,7 @@ async function callModel({ tier, system, user, maxTokens = 900, signal, json = f
     res = await fetch(workerBase() + '/cf', { method: 'POST', signal, headers: workerHeaders(),
       body: JSON.stringify({ model, system, user, max_tokens: maxTokens, json }) });
     data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error?.message || `Workers AI request failed (${res.status})`);
+    if (!res.ok) throw new Error(data?.error?.message || (res.status === 405 || res.status === 404 ? `The Worker URL doesn't point at folio-claude (${res.status}). Check it in Settings.` : `Workers AI request failed (${res.status})`));
     return data.text || '';
   }
   const body = JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] });
@@ -935,10 +935,10 @@ function openSettings() {
     <h4>Project notes for the co-writer</h4>
     <textarea id="s-style" rows="3">${esc(P.style)}</textarea>
     <h4>Connection</h4>
-    <p class="hint">Your folio-claude Worker handles both Cloudflare's open models and Claude, so no keys live in this page.</p>
+    <p class="hint">Your folio-claude Worker holds the Claude API key as a Cloudflare secret and runs the open models, so no keys live in this page.</p>
     <label>Worker URL <input id="s-worker" value="${esc(S.workerUrl)}" placeholder="https://folio-claude.yourname.workers.dev"></label>
     <label>Worker token <input id="s-token" type="password" value="${esc(S.workerToken)}" placeholder="your FOLIO_TOKEN"></label>
-    <label>Claude API key (only if not using the Worker) <input id="s-key" type="password" value="${esc(S.apiKey)}" placeholder="sk-ant-…"></label>
+    <div class="btnrow"><button data-act2="test-conn">Test connection</button><span id="conn-result" class="hint"></span></div>
     <h4>Live co-writing (each finished paragraph)</h4>
     ${modelPicker('s-livem', S.liveModel)}
     <h4>Serious review (whole document and Ask)</h4>
@@ -958,7 +958,7 @@ function openSettings() {
     Object.assign(S, {
       theme: $('#s-theme').value, mode: $('#s-mode').value, font: $('#s-font').value,
       fontSize: +$('#s-size').value || 17, width: +$('#s-width').value || 76,
-      workerUrl: $('#s-worker').value.trim(), workerToken: $('#s-token').value.trim(), apiKey: $('#s-key').value.trim(),
+      workerUrl: normaliseWorkerUrl($('#s-worker').value), workerToken: $('#s-token').value.trim(),
       liveModel: $('#s-livem').value, liveProvider: modelInfo($('#s-livem').value).provider,
       deepModel: $('#s-deepm').value, deepProvider: modelInfo($('#s-deepm').value).provider,
       autoReview: $('#s-auto').checked, reviewOnPause: $('#s-pause').checked, delay: Math.max(2, +$('#s-delay').value || 8),
@@ -974,6 +974,26 @@ function openSettings() {
   $('#modal .form').addEventListener('change', live);
 }
 
+function normaliseWorkerUrl(v) {
+  v = v.trim(); if (!v) return '';
+  if (!/^https?:\/\//i.test(v)) v = 'https://' + v;
+  try { const u = new URL(v.replace(/^http:/i, 'https:')); return u.origin; } catch { return v; }
+}
+async function testConnection() {
+  const out = $('#conn-result'); const say = (t, bad) => { out.textContent = t; out.style.color = bad ? 'var(--error)' : 'var(--em)'; };
+  if (!S.workerUrl) return say('Enter your Worker URL first.', true);
+  if (/github\.io$/i.test(new URL(S.workerUrl).hostname)) return say('That is the Folio site address. Use your folio-claude …workers.dev address instead.', true);
+  say('Testing…');
+  const results = [];
+  try { const d = await api('GET', '/data/projects'); results.push(`Storage OK (${d.projects.length} project${d.projects.length === 1 ? '' : 's'} saved)`); }
+  catch (e) { return say(e.status === 401 ? 'The Worker rejected the token. Check it matches FOLIO_TOKEN.' : e.status === 405 || e.status === 404 ? 'That address answered, but it is not the updated folio-claude Worker. Check the URL, and that the latest worker.js is deployed.' : 'Could not reach the Worker: ' + e.message, true); }
+  try {
+    const t = await callModel({ tier: 'live', system: 'Reply with the single word OK.', user: 'Say OK.', maxTokens: 20 });
+    results.push(`co-writer OK (${modelInfo(S.liveModel).name})`);
+  } catch (e) { results.push('co-writer failed: ' + e.message); say(results.join(' · '), true); return; }
+  say(results.join(' · '));
+  syncAll();
+}
 function modelBlurb(id) {
   const m = modelInfo(id);
   return `<span class="mstat">Cost <b>${dots(m.cost)}</b> · Speed <b>${dots(m.speed)}</b> · Quality <b>${dots(m.quality)}</b></span><br>${esc(m.note)}`;
@@ -1071,6 +1091,7 @@ async function boot() {
     if (a === 'export-ms') download(`${P.title}.md`, compileManuscript());
     if (a === 'export-json') download(`${P.title} backup ${today()}.json`, JSON.stringify({ ...P, _sync: undefined }, null, 1), 'application/json');
     if (a === 'import') importFiles();
+    if (a === 'test-conn') testConnection();
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); document.body.classList.remove('focus'); } });
   view.dom.addEventListener('keyup', renderStatus);
