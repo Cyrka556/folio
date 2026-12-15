@@ -1,0 +1,786 @@
+import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, Decoration, ViewPlugin, MatchDecorator } from '@codemirror/view';
+import { EditorState, StateField, StateEffect, Compartment } from '@codemirror/state';
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
+import { autocompletion } from '@codemirror/autocomplete';
+import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { diffWords } from 'diff';
+
+// ---------- utilities ----------
+const $ = (s, el = document) => el.querySelector(s);
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const words = (s) => (s.match(/[A-Za-z0-9À-ɏ'’-]+/g) || []).length;
+const fmtDate = (ms) => new Date(ms).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const today = () => new Date().toISOString().slice(0, 10);
+function download(name, text, type = 'text/markdown') {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function toast(msg) {
+  const el = $('#toast'); el.textContent = msg; el.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+// ---------- storage ----------
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('folio', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('projects', { keyPath: 'id' });
+      r.onsuccess = () => { this.db = r.result; res(); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  tx(mode, fn) {
+    return new Promise((res, rej) => {
+      const s = this.db.transaction('projects', mode).objectStore('projects');
+      const r = fn(s); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+  },
+  all() { return this.tx('readonly', (s) => s.getAll()); },
+  put(p) { return this.tx('readwrite', (s) => s.put(p)); },
+  del(id) { return this.tx('readwrite', (s) => s.delete(id)); },
+};
+
+const SETTINGS_KEY = 'folio.settings';
+const defaults = {
+  theme: 'slate', mode: 'dark', font: 'mono', fontSize: 17, width: 76,
+  workerUrl: '', workerToken: '', apiKey: '',
+  liveModel: 'claude-haiku-5-5', deepModel: 'claude-sonnet-5-5',
+  autoReview: true, delay: 3, lastProject: null,
+};
+let S = { ...defaults, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')) };
+const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+
+// ---------- themes ----------
+const THEMES = {
+  slate: {
+    dark: ['#D8DEE9', '#1C1F26', '#343A48', '#E5C07B', '#4C566A', '#81A1C1', '#E5C07B', '#A3BE8C', '#B48EAD', '#88C0D0', '#E06C75'],
+    light: ['#2E3440', '#FAFAF7', '#DCE4EE', '#8A5A00', '#A7ADBA', '#3B6EA8', '#8A5A00', '#4F7A3A', '#7A4E8C', '#2F7A8C', '#C0392B'],
+  },
+  frost: {
+    dark: ['#CDD6E4', '#171B22', '#2A3342', '#8FBCDB', '#465264', '#8FBCDB', '#A9C8F0', '#9CC9C1', '#A3AFC2', '#7FB4E0', '#E07A7A'],
+    light: ['#26303D', '#F5F8FB', '#D6E2F0', '#2C6BAE', '#A3B0C0', '#2C6BAE', '#1F4F86', '#2E7A72', '#56657A', '#2C6BAE', '#C0392B'],
+  },
+  dusk: {
+    dark: ['#DCD7D2', '#1E1F24', '#3A3640', '#D8A47F', '#57535E', '#C5A3C9', '#D8A47F', '#9FBFA5', '#A9A2B8', '#8FA9D6', '#E2747E'],
+    light: ['#2F2C33', '#FAF8F5', '#E7E0EA', '#9A5B34', '#B3ACB6', '#7D5687', '#9A5B34', '#4E7A57', '#6A6378', '#3E66A3', '#B83A45'],
+  },
+};
+const VARS = ['fg', 'bg', 'sel', 'cursor', 'markup', 'accent', 'heading', 'em', 'block', 'link', 'error'];
+const FONTS = {
+  mono: 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace',
+  serif: '"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif',
+  sans: 'system-ui, "Segoe UI", sans-serif',
+};
+function applyTheme() {
+  const pal = THEMES[S.theme][S.mode];
+  const r = document.documentElement.style;
+  VARS.forEach((v, i) => r.setProperty('--' + v, pal[i]));
+  r.setProperty('--efont', FONTS[S.font]);
+  r.setProperty('--efs', S.fontSize + 'px');
+  r.setProperty('--ewidth', S.width + 'ch');
+  document.documentElement.dataset.mode = S.mode;
+}
+
+// ---------- project model ----------
+const WIKI_TEMPLATES = {
+  Characters: '## Summary\n\n## Appearance\n\n## Voice and manner\n\n## Notes\n',
+  Locations: '## Summary\n\n## Sights, sounds and smells\n\n## Notes\n',
+  Plot: '## What happens\n\n## Why it matters\n\n## Open questions\n',
+};
+const wikiTemplate = (cat) => WIKI_TEMPLATES[cat] || '## Summary\n\n## Notes\n';
+
+function newProject(title = 'Untitled project') {
+  const p = {
+    id: uid(), title, created: Date.now(), updated: Date.now(),
+    style: 'British English. Past tense, third person. Keep the narrator\'s voice.',
+    categories: ['Characters', 'Locations', 'Plot', 'Items', 'Lore'],
+    docs: {}, sessionStart: { date: today(), words: null },
+  };
+  return p;
+}
+function addDoc(p, d) {
+  const doc = { id: uid(), title: 'Untitled', content: '', versions: [], order: Date.now(), parent: null, ...d };
+  p.docs[doc.id] = doc; return doc;
+}
+function seedProject() {
+  const p = newProject('My writing');
+  const ch = addDoc(p, { kind: 'chapter', title: 'Chapter 1', order: 1 });
+  addDoc(p, { kind: 'scene', parent: ch.id, title: 'Welcome', order: 1, content: SEED_TEXT });
+  addDoc(p, { kind: 'wiki', category: 'Characters', title: 'Example character', content: '## Summary\nA sample wiki entry. Mention [[Example character]] in a scene and it will show up in the Wiki tab.\n\n## Notes\n' });
+  return p;
+}
+const SEED_TEXT = __SEED__;
+
+const children = (p, parent, kind) => Object.values(p.docs).filter((d) => d.parent === parent && (!kind || d.kind === kind)).sort((a, b) => a.order - b.order);
+const wikiOf = (p, cat) => Object.values(p.docs).filter((d) => d.kind === 'wiki' && d.category === cat).sort((a, b) => a.title.localeCompare(b.title));
+const manuscriptDocs = (p) => children(p, null, 'chapter').flatMap((c) => [c, ...children(p, c.id, 'scene')]).concat(children(p, null, 'scene'));
+const projectWords = (p) => manuscriptDocs(p).reduce((n, d) => n + words(d.content), 0);
+
+// ---------- app state ----------
+let projects = [];
+let P = null;          // current project
+let cur = null;        // current doc
+let saveTimer = null;
+let rightTab = 'cowriter';
+
+function persist() {
+  if (!P) return;
+  clearTimeout(saveTimer);
+  $('#savestate').textContent = 'Saving…';
+  saveTimer = setTimeout(async () => {
+    P.updated = Date.now();
+    await DB.put(P);
+    $('#savestate').textContent = 'Saved';
+  }, 600);
+}
+
+// ---------- editor ----------
+const highlight = HighlightStyle.define([
+  { tag: [t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6, t.heading], color: 'var(--heading)', fontWeight: '600' },
+  { tag: t.emphasis, color: 'var(--em)', fontStyle: 'italic' },
+  { tag: t.strong, color: 'var(--em)', fontWeight: '700' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: [t.link, t.url], color: 'var(--link)' },
+  { tag: [t.processingInstruction, t.contentSeparator, t.meta], color: 'var(--markup)' },
+  { tag: [t.quote, t.monospace], color: 'var(--block)' },
+  { tag: t.list, color: 'var(--fg)' },
+]);
+
+const wikiLinkDeco = new MatchDecorator({
+  regexp: /\[\[([^\]\n]+)\]\]/g,
+  decoration: (m) => Decoration.mark({ class: 'cm-wikilink', attributes: { 'data-wiki': m[1] } }),
+});
+const wikiLinks = ViewPlugin.fromClass(class {
+  constructor(v) { this.decorations = wikiLinkDeco.createDeco(v); }
+  update(u) { this.decorations = wikiLinkDeco.updateDeco(u, this.decorations); }
+}, {
+  decorations: (v) => v.decorations,
+  eventHandlers: {
+    mousedown(e) {
+      const el = e.target.closest?.('.cm-wikilink');
+      if (el && (e.ctrlKey || e.metaKey)) { e.preventDefault(); openWikiByName(el.dataset.wiki); return true; }
+    },
+  },
+});
+
+function wikiCompletion(ctx) {
+  const m = ctx.matchBefore(/\[\[[^\]\n]*/);
+  if (!m || !P) return null;
+  return {
+    from: m.from + 2,
+    options: Object.values(P.docs).filter((d) => d.kind === 'wiki').map((d) => ({ label: d.title, detail: d.category, apply: d.title + ']]' })),
+    validFor: /^[^\]\n]*$/,
+  };
+}
+
+// suggestion underlines
+const setSugg = StateEffect.define();
+const suggField = StateField.define({
+  create: () => Decoration.none,
+  update(set, tr) {
+    set = set.map(tr.changes);
+    for (const e of tr.effects) if (e.is(setSugg)) set = e.value;
+    if (tr.docChanged) {
+      const doc = tr.state.doc;
+      set = set.update({ filter: (f, to, d) => doc.sliceString(f, to) === d.spec.quote });
+    }
+    return set;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+const suggMark = (s) => Decoration.mark({ class: 'cm-sugg cm-sugg-' + s.type, id: s.id, quote: s.quote, attributes: { 'data-sid': s.id } });
+
+const editorTheme = EditorView.theme({
+  '&': { height: '100%', color: 'var(--fg)', backgroundColor: 'transparent', fontSize: 'var(--efs)' },
+  '.cm-scroller': { fontFamily: 'var(--efont)', lineHeight: '1.75', padding: '28px 0 40vh', paddingLeft: 'max(0px, calc((100% - var(--ewidth) - 90px) / 2))' },
+  '.cm-content': { caretColor: 'var(--cursor)', maxWidth: 'var(--ewidth)', paddingRight: '24px' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--cursor)', borderLeftWidth: '2px' },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'var(--sel) !important' },
+  '.cm-gutters': { backgroundColor: 'transparent', color: 'var(--markup)', border: 'none', fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '12px' },
+  '.cm-lineNumbers .cm-gutterElement': { padding: '0 14px 0 18px', minWidth: '44px', lineHeight: 'calc(var(--efs) * 1.75)' },
+  '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--fg) 4%, transparent)' },
+  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--accent)' },
+  '.cm-searchMatch': { backgroundColor: 'color-mix(in srgb, var(--accent) 30%, transparent)' },
+  '.cm-tooltip': { backgroundColor: 'var(--panel2)', color: 'var(--fg)', border: '1px solid var(--line)' },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--sel)', color: 'var(--fg)' },
+  '.cm-panels': { backgroundColor: 'var(--panel2)', color: 'var(--fg)' },
+});
+
+const editable = new Compartment();
+let view;
+function makeEditor() {
+  view = new EditorView({
+    parent: $('#editor'),
+    state: EditorState.create({ doc: '', extensions: baseExtensions() }),
+  });
+}
+function baseExtensions() {
+  return [
+    lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), drawSelection(), history(),
+    EditorView.lineWrapping, markdown({ base: markdownLanguage }), syntaxHighlighting(highlight),
+    search({ top: true }), highlightSelectionMatches(),
+    autocompletion({ override: [wikiCompletion], icons: false }),
+    keymap.of([
+      { key: 'Mod-Enter', run: () => { reviewParagraph(true); return true; } },
+      { key: 'Mod-Shift-Enter', run: () => { reviewDocument(); return true; } },
+      { key: 'Mod-s', run: () => { saveDraftPrompt(); return true; } },
+      { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
+      ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab,
+    ]),
+    wikiLinks, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
+    EditorView.updateListener.of(onEditorUpdate),
+  ];
+}
+
+function loadDoc(doc) {
+  if (cur && view) cur.content = view.state.doc.toString();
+  cur = doc;
+  suggestions = []; lastReviewed = '';
+  view.setState(EditorState.create({ doc: doc.content, extensions: baseExtensions() }));
+  $('#doctitle').value = doc.title;
+  $('#dockind').textContent = doc.kind === 'wiki' ? doc.category : doc.kind === 'chapter' ? 'Chapter notes' : 'Scene';
+  renderTree(); renderStatus(); renderRight();
+  view.focus();
+}
+
+function onEditorUpdate(u) {
+  if (u.docChanged && cur) {
+    cur.content = u.state.doc.toString();
+    autoVersion(cur);
+    persist(); renderStatus();
+    if (rightTab === 'outline') renderOutline();
+    scheduleReview();
+  }
+  if (u.docChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(setSugg)))) syncSuggestionList();
+  if (u.selectionSet && rightTab === 'outline') highlightOutline();
+}
+
+// ---------- tree ----------
+function renderTree() {
+  const el = $('#tree');
+  let h = `<div class="sect"><span>Manuscript</span><span class="acts"><button data-act="add-chapter" title="New chapter">+ ch</button><button data-act="add-scene-root" title="New scene">+ sc</button></span></div>`;
+  const row = (d, cls, extra = '') => `<div class="row ${cls} ${cur && cur.id === d.id ? 'on' : ''}" data-id="${d.id}"><span class="t">${esc(d.title)}</span><span class="wc">${words(d.content) || ''}</span><span class="acts">${extra}<button data-act="up" title="Move up">↑</button><button data-act="down" title="Move down">↓</button><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">×</button></span></div>`;
+  for (const ch of children(P, null, 'chapter')) {
+    h += row(ch, 'chapter', `<button data-act="add-scene" title="New scene in chapter">+</button>`);
+    for (const sc of children(P, ch.id, 'scene')) h += row(sc, 'scene indent');
+  }
+  for (const sc of children(P, null, 'scene')) h += row(sc, 'scene');
+  h += `<div class="sect wikisect"><span>Wiki</span><span class="acts"><button data-act="add-category" title="New category">+ category</button></span></div>`;
+  for (const cat of P.categories) {
+    const open = !(P.collapsed || []).includes(cat);
+    h += `<div class="row cat" data-cat="${esc(cat)}"><span class="t">${open ? '▾' : '▸'} ${esc(cat)}</span><span class="wc">${wikiOf(P, cat).length || ''}</span><span class="acts"><button data-act="add-entry" title="New entry">+</button><button data-act="rename-cat" title="Rename">✎</button><button data-act="delete-cat" title="Delete">×</button></span></div>`;
+    if (open) for (const w of wikiOf(P, cat)) h += row(w, 'wiki indent');
+  }
+  el.innerHTML = h;
+}
+
+function treeClick(e) {
+  const btn = e.target.closest('button');
+  const rowEl = e.target.closest('.row');
+  const act = btn?.dataset.act;
+  const id = rowEl?.dataset.id;
+  const cat = rowEl?.dataset.cat;
+  const doc = id && P.docs[id];
+  if (act === 'add-chapter') { const t = prompt('Chapter title', 'New chapter'); if (t) { const d = addDoc(P, { kind: 'chapter', title: t }); persist(); loadDoc(addDoc(P, { kind: 'scene', parent: d.id, title: 'Scene 1' })); } return; }
+  if (act === 'add-scene-root') { const t = prompt('Scene title', 'New scene'); if (t) { persist(); loadDoc(addDoc(P, { kind: 'scene', title: t })); } return; }
+  if (act === 'add-scene') { const t = prompt('Scene title', 'New scene'); if (t) { persist(); loadDoc(addDoc(P, { kind: 'scene', parent: id, title: t })); } return; }
+  if (act === 'add-category') { const t = prompt('Category name (e.g. Factions, Timeline, Research)'); if (t && !P.categories.includes(t)) { P.categories.push(t); persist(); renderTree(); } return; }
+  if (act === 'add-entry') { const t = prompt(`New ${cat} entry`); if (t) { persist(); loadDoc(addDoc(P, { kind: 'wiki', category: cat, title: t, content: wikiTemplate(cat) })); } return; }
+  if (act === 'rename-cat') {
+    const t = prompt('Rename category', cat); if (t && t !== cat) {
+      P.categories = P.categories.map((c) => (c === cat ? t : c));
+      Object.values(P.docs).forEach((d) => { if (d.category === cat) d.category = t; });
+      persist(); renderTree();
+    } return;
+  }
+  if (act === 'delete-cat') {
+    const n = wikiOf(P, cat).length;
+    if (confirm(n ? `Delete "${cat}" and its ${n} entries?` : `Delete "${cat}"?`)) {
+      wikiOf(P, cat).forEach((d) => delete P.docs[d.id]);
+      P.categories = P.categories.filter((c) => c !== cat);
+      if (cur && !P.docs[cur.id]) cur = null, loadDoc(firstDoc());
+      persist(); renderTree();
+    } return;
+  }
+  if (act === 'rename' && doc) { const t = prompt('Rename', doc.title); if (t) { doc.title = t; if (cur === doc) $('#doctitle').value = t; persist(); renderTree(); } return; }
+  if (act === 'delete' && doc) {
+    const kids = children(P, doc.id);
+    if (confirm(kids.length ? `Delete "${doc.title}" and its ${kids.length} scenes?` : `Delete "${doc.title}"?`)) {
+      kids.forEach((k) => delete P.docs[k.id]); delete P.docs[doc.id];
+      if (!P.docs[cur?.id]) { cur = null; loadDoc(firstDoc()); }
+      persist(); renderTree();
+    } return;
+  }
+  if ((act === 'up' || act === 'down') && doc) {
+    const sibs = doc.kind === 'wiki' ? wikiOf(P, doc.category) : children(P, doc.parent, doc.kind);
+    const i = sibs.indexOf(doc), j = act === 'up' ? i - 1 : i + 1;
+    if (j >= 0 && j < sibs.length) { const o = sibs[j].order; sibs[j].order = doc.order; doc.order = o; persist(); renderTree(); }
+    return;
+  }
+  if (cat && !btn) { P.collapsed = P.collapsed || []; P.collapsed = P.collapsed.includes(cat) ? P.collapsed.filter((c) => c !== cat) : [...P.collapsed, cat]; persist(); renderTree(); return; }
+  if (doc && !btn) loadDoc(doc);
+}
+function firstDoc() {
+  const m = manuscriptDocs(P);
+  return m.find((d) => d.kind === 'scene') || m[0] || Object.values(P.docs)[0] || addDoc(P, { kind: 'scene', title: 'Scene 1' });
+}
+function openWikiByName(name) {
+  const d = Object.values(P.docs).find((x) => x.kind === 'wiki' && x.title.toLowerCase() === name.toLowerCase());
+  if (d) return loadDoc(d);
+  const cat = prompt(`No wiki entry called "${name}". Create it in which category?\n${P.categories.join(', ')}`, P.categories[0]);
+  if (cat) { if (!P.categories.includes(cat)) P.categories.push(cat); persist(); loadDoc(addDoc(P, { kind: 'wiki', category: cat, title: name, content: wikiTemplate(cat) })); }
+}
+
+// ---------- status ----------
+function renderStatus() {
+  if (!P || !cur) return;
+  const pw = projectWords(P);
+  if (P.sessionStart.date !== today() || P.sessionStart.words == null) P.sessionStart = { date: today(), words: pw };
+  const sess = pw - P.sessionStart.words;
+  const sel = view.state.selection.main;
+  const selW = sel.empty ? '' : ` · ${words(view.state.sliceDoc(sel.from, sel.to))} selected`;
+  $('#stat').textContent = `${words(cur.content).toLocaleString()} words${selW} · project ${pw.toLocaleString()} · today ${sess >= 0 ? '+' : ''}${sess.toLocaleString()}`;
+}
+
+// ---------- right panel ----------
+function setTab(tab) {
+  rightTab = tab;
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+  renderRight();
+}
+function renderRight() {
+  if (!cur) return;
+  if (rightTab === 'cowriter') renderCowriter();
+  if (rightTab === 'outline') renderOutline();
+  if (rightTab === 'refs') renderRefs();
+  if (rightTab === 'drafts') renderDrafts();
+}
+
+// outline
+function renderOutline() {
+  const doc = view.state.doc; const items = [];
+  for (let i = 1; i <= doc.lines; i++) {
+    const m = /^(#{1,6})\s+(.*)/.exec(doc.line(i).text);
+    if (m) items.push({ n: i, level: m[1].length, text: m[2] });
+  }
+  $('#panel').innerHTML = items.length
+    ? `<div class="list">${items.map((it) => `<button class="oitem" data-line="${it.n}" style="padding-left:${(it.level - 1) * 14 + 10}px"><span class="ln">${it.n}</span>${esc(it.text)}</button>`).join('')}</div>`
+    : `<p class="hint">Add headings (# Title, ## Section) to build an outline you can click to jump around.</p>`;
+  highlightOutline();
+}
+function highlightOutline() {
+  const line = view.state.doc.lineAt(view.state.selection.main.head).number;
+  let best = null;
+  document.querySelectorAll('.oitem').forEach((b) => { b.classList.remove('on'); if (+b.dataset.line <= line) best = b; });
+  best?.classList.add('on');
+}
+function jumpToLine(n) {
+  const l = view.state.doc.line(n);
+  view.dispatch({ selection: { anchor: l.from }, effects: EditorView.scrollIntoView(l.from, { y: 'start', yMargin: 60 }) });
+  view.focus();
+}
+
+// refs
+function renderRefs() {
+  const text = view.state.doc.toString();
+  const lower = text.toLowerCase();
+  const wiki = Object.values(P.docs).filter((d) => d.kind === 'wiki' && d.id !== cur.id);
+  const mentioned = wiki.filter((w) => lower.includes(w.title.toLowerCase()));
+  let backlinks = [];
+  if (cur.kind === 'wiki') {
+    const name = cur.title.toLowerCase();
+    backlinks = Object.values(P.docs).filter((d) => d.id !== cur.id && d.content.toLowerCase().includes(name));
+  }
+  const card = (d) => {
+    const summary = d.content.replace(/^#+.*$/gm, '').replace(/\[\[|\]\]/g, '').trim().slice(0, 140);
+    return `<button class="ref" data-open="${d.id}"><span class="chip">${esc(d.kind === 'wiki' ? d.category : d.kind)}</span><b>${esc(d.title)}</b><span class="sum">${esc(summary)}</span></button>`;
+  };
+  $('#panel').innerHTML =
+    `<h4>Wiki entries in this document</h4>` + (mentioned.length ? mentioned.map(card).join('') : `<p class="hint">None yet. Type [[ to link a wiki entry, or mention one by name. Ctrl+click a link to open it.</p>`) +
+    (cur.kind === 'wiki' ? `<h4>Mentioned in</h4>` + (backlinks.length ? backlinks.map(card).join('') : `<p class="hint">Nothing mentions ${esc(cur.title)} yet.</p>`) : '');
+}
+
+// ---------- drafts ----------
+function autoVersion(doc) {
+  const d = today();
+  if (doc._autoDay === d) return;
+  doc._autoDay = d;
+  const last = doc.versions[doc.versions.length - 1];
+  if (doc.content.trim() && (!last || last.content !== doc.content)) {
+    doc.versions.push({ id: uid(), name: 'Auto · start of ' + new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), at: Date.now(), content: doc.content, auto: true });
+    const autos = doc.versions.filter((v) => v.auto);
+    if (autos.length > 10) doc.versions = doc.versions.filter((v) => v !== autos[0]);
+    if (rightTab === 'drafts') renderDrafts();
+  }
+}
+function saveDraftPrompt() {
+  if (!cur) return;
+  const n = cur.versions.filter((v) => !v.auto).length + 1;
+  const name = prompt('Name this draft', `Draft ${n}`);
+  if (!name) return;
+  cur.versions.push({ id: uid(), name, at: Date.now(), content: view.state.doc.toString() });
+  persist(); toast(`Saved "${name}"`); if (rightTab === 'drafts') renderDrafts();
+}
+function renderDrafts() {
+  const vs = [...cur.versions].reverse();
+  const nowW = words(view.state.doc.toString());
+  $('#panel').innerHTML = `<button class="primary wide" data-act="save-draft">Save current as a draft <kbd>Ctrl+S</kbd></button>` +
+    (vs.length ? vs.map((v) => {
+      const w = words(v.content), dlt = nowW - w;
+      return `<div class="draft"><div><b>${esc(v.name)}</b><span class="meta">${fmtDate(v.at)} · ${w} words · now ${dlt >= 0 ? '+' : ''}${dlt}</span></div><div class="acts2"><button data-act="compare" data-v="${v.id}">Compare</button><button data-act="restore" data-v="${v.id}">Restore</button><button data-act="del-draft" data-v="${v.id}" title="Delete">×</button></div></div>`;
+    }).join('') : `<p class="hint">Drafts are snapshots of this document. Save one before a big revision, then compare or restore later. Folio also keeps an automatic snapshot at the start of each day you edit.</p>`);
+}
+function compareDraft(v) {
+  const parts = diffWords(v.content, view.state.doc.toString());
+  const html = parts.map((p) => p.added ? `<ins>${esc(p.value)}</ins>` : p.removed ? `<del>${esc(p.value)}</del>` : esc(p.value)).join('');
+  openModal(`<div class="mhead"><b>${esc(v.name)} → current</b><span class="meta"><del>removed</del> <ins>added</ins></span><button data-close>Close</button></div><div class="diff">${html}</div>`, true);
+}
+function restoreDraft(v) {
+  if (!confirm(`Replace the current text with "${v.name}"? The current text will be saved as a draft first.`)) return;
+  cur.versions.push({ id: uid(), name: 'Before restoring ' + v.name, at: Date.now(), content: view.state.doc.toString() });
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: v.content } });
+  persist(); renderDrafts(); toast('Draft restored');
+}
+
+// ---------- co-writer ----------
+let suggestions = [];
+let lastReviewed = '';
+let reviewTimer = null;
+let inflight = null;
+let cwStatus = 'idle';
+let askAnswer = '';
+
+function connected() { return !!(S.workerUrl || S.apiKey); }
+
+async function callClaude({ model, system, user, maxTokens = 900, signal }) {
+  const body = JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] });
+  let res;
+  if (S.workerUrl) {
+    res = await fetch(S.workerUrl, { method: 'POST', signal, headers: { 'content-type': 'application/json', ...(S.workerToken ? { 'x-folio-token': S.workerToken } : {}) }, body });
+  } else {
+    res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal, body,
+      headers: { 'content-type': 'application/json', 'x-api-key': S.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+    });
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || `Request failed (${res.status})`);
+  return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+}
+
+function paragraphAt(pos) {
+  const doc = view.state.doc;
+  let a = doc.lineAt(pos), b = a;
+  if (!a.text.trim()) {
+    let n = a.number - 1;
+    while (n >= 1 && !doc.line(n).text.trim()) n--;
+    if (n < 1) return null;
+    a = b = doc.line(n);
+  }
+  while (a.number > 1 && doc.line(a.number - 1).text.trim()) a = doc.line(a.number - 1);
+  while (b.number < doc.lines && doc.line(b.number + 1).text.trim()) b = doc.line(b.number + 1);
+  return { from: a.from, to: b.to, text: doc.sliceString(a.from, b.to) };
+}
+function previousParagraph(from) {
+  const doc = view.state.doc; let n = doc.lineAt(from).number - 1;
+  while (n >= 1 && !doc.line(n).text.trim()) n--;
+  return n >= 1 ? paragraphAt(doc.line(n).from)?.text || '' : '';
+}
+function wikiContext(text) {
+  const lower = text.toLowerCase();
+  return Object.values(P.docs).filter((d) => d.kind === 'wiki' && lower.includes(d.title.toLowerCase()))
+    .slice(0, 6).map((d) => `- ${d.title} (${d.category}): ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+}
+
+const REVIEW_SYSTEM = (max) => `You are a quiet co-writer inside a prose editor, like a code assistant but for creative writing.
+Review only the TARGET text. Offer at most ${max} small, high-value suggestions: tense consistency, word choice, phrasing, grammar or punctuation, consistency with the project notes and wiki, or a short question for the author.
+Preserve the author's voice, style and intent. Prefer minimal edits; never rewrite a whole paragraph. If the text is fine, return no suggestions. Never flag something purely as a matter of taste.
+Respond with JSON only, no prose, in this shape:
+{"suggestions":[{"type":"tense|word|phrasing|grammar|consistency|question","quote":"the shortest exact span copied verbatim from TARGET","replacement":"replacement text for quote (empty string for a question)","note":"why, in 15 words or fewer"}]}`;
+
+function buildUser(target, prev) {
+  return `PROJECT NOTES (style and conventions):\n${P.style || '(none)'}\n\n` +
+    (wikiContext(target + ' ' + prev) ? `RELEVANT WIKI ENTRIES:\n${wikiContext(target + ' ' + prev)}\n\n` : '') +
+    (prev ? `PREVIOUS PARAGRAPH (context only, do not review):\n${prev}\n\n` : '') +
+    `TARGET:\n${target}`;
+}
+
+function scheduleReview() {
+  clearTimeout(reviewTimer);
+  if (!S.autoReview || !connected() || !cur) return;
+  reviewTimer = setTimeout(() => reviewParagraph(false), S.delay * 1000);
+}
+
+async function reviewParagraph(manual) {
+  if (!connected()) { if (manual) { setTab('cowriter'); toast('Connect Claude in Settings first'); } return; }
+  const para = paragraphAt(view.state.selection.main.head);
+  if (!para || words(para.text) < 6) { if (manual) toast('Put the cursor in a paragraph to review'); return; }
+  if (!manual && para.text === lastReviewed) return;
+  lastReviewed = para.text;
+  await runReview({ model: S.liveModel, target: para.text, range: para, prev: previousParagraph(para.from), max: 4 });
+}
+
+async function reviewDocument() {
+  if (!connected()) { setTab('cowriter'); toast('Connect Claude in Settings first'); return; }
+  const text = view.state.doc.toString();
+  if (!text.trim()) return;
+  await runReview({ model: S.deepModel, target: text, range: { from: 0, to: text.length }, prev: '', max: 12, maxTokens: 2500 });
+}
+
+async function runReview({ model, target, range, prev, max, maxTokens }) {
+  inflight?.abort();
+  const ctrl = new AbortController(); inflight = ctrl;
+  const docId = cur.id;
+  setCw('thinking');
+  try {
+    const out = await callClaude({ model, system: REVIEW_SYSTEM(max), user: buildUser(target, prev), maxTokens, signal: ctrl.signal });
+    if (ctrl.signal.aborted || !cur || cur.id !== docId) return;
+    const json = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
+    const doc = view.state.doc;
+    const found = [];
+    for (const s of (json.suggestions || []).slice(0, max)) {
+      if (!s.quote) continue;
+      let at = doc.sliceString(range.from, Math.min(range.to + 50, doc.length)).indexOf(s.quote);
+      at = at >= 0 ? at + range.from : doc.toString().indexOf(s.quote);
+      if (at < 0) continue;
+      if (found.some((f) => at < f.to && at + s.quote.length > f.from)) continue;
+      found.push({ id: uid(), type: ['tense', 'word', 'phrasing', 'grammar', 'consistency', 'question'].includes(s.type) ? s.type : 'phrasing', quote: s.quote, replacement: s.replacement ?? '', note: s.note || '', from: at, to: at + s.quote.length });
+    }
+    // keep suggestions outside the reviewed range, replace those inside it
+    const keep = suggestions.filter((s) => { const r = liveRange(s.id); return r && (r.to < range.from || r.from > range.to); });
+    suggestions = [...keep, ...found];
+    pushDecorations();
+    setCw(found.length ? 'idle' : 'clean');
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    setCw('error', e.message);
+  } finally { if (inflight === ctrl) inflight = null; }
+}
+
+function liveRange(id) {
+  let r = null;
+  view.state.field(suggField).between(0, view.state.doc.length, (f, to, d) => { if (d.spec.id === id) r = { from: f, to }; });
+  return r;
+}
+function pushDecorations() {
+  const marks = suggestions.map((s) => { const r = liveRange(s.id) || { from: s.from, to: s.to }; return suggMark(s).range(r.from, r.to); })
+    .sort((a, b) => a.from - b.from);
+  view.dispatch({ effects: setSugg.of(Decoration.set(marks, true)) });
+}
+function syncSuggestionList() {
+  const live = new Set();
+  view.state.field(suggField).between(0, view.state.doc.length, (f, to, d) => { live.add(d.spec.id); });
+  const before = suggestions.length;
+  suggestions = suggestions.filter((s) => live.has(s.id));
+  if (rightTab === 'cowriter' && (before !== suggestions.length || cwDirty)) { cwDirty = false; renderCowriter(); }
+}
+let cwDirty = false;
+function setCw(state, msg = '') { cwStatus = state; cwStatus_msg = msg; cwDirty = true; if (rightTab === 'cowriter') renderCowriter(); $('#cwdot').className = 'dot ' + state; }
+let cwStatus_msg = '';
+
+function acceptSuggestion(id) {
+  const s = suggestions.find((x) => x.id === id); const r = liveRange(id);
+  if (!s || !r) return;
+  if (s.type === 'question') return dismissSuggestion(id);
+  view.dispatch({ changes: { from: r.from, to: r.to, insert: s.replacement } });
+  suggestions = suggestions.filter((x) => x.id !== id); pushDecorations(); renderCowriter(); view.focus();
+}
+function dismissSuggestion(id) { suggestions = suggestions.filter((x) => x.id !== id); pushDecorations(); renderCowriter(); }
+function showSuggestion(id) {
+  const r = liveRange(id); if (!r) return;
+  view.dispatch({ selection: { anchor: r.from, head: r.to }, effects: EditorView.scrollIntoView(r.from, { y: 'center' }) }); view.focus();
+}
+
+const TYPE_LABEL = { tense: 'Tense', word: 'Word choice', phrasing: 'Phrasing', grammar: 'Grammar', consistency: 'Consistency', question: 'Question' };
+function renderCowriter() {
+  if (!connected()) {
+    $('#panel').innerHTML = `<p class="hint">The co-writer reviews the paragraph you're working on whenever you pause, and suggests fixes for tense, word choice and phrasing, or asks a question.</p><button class="primary wide" data-act="settings">Connect Claude</button>`;
+    return;
+  }
+  const ordered = [...suggestions].sort((a, b) => (liveRange(a.id)?.from ?? 0) - (liveRange(b.id)?.from ?? 0));
+  const status = cwStatus === 'thinking' ? 'Reading…' : cwStatus === 'error' ? `Couldn't review: ${esc(cwStatus_msg)}` : cwStatus === 'clean' && !ordered.length ? 'Looks good. Nothing to suggest.' : S.autoReview ? `Reviews after ${S.delay}s pause` : 'Auto-review off';
+  let h = `<div class="cwbar"><span class="cwstat ${cwStatus}">${status}</span><span class="acts2"><button data-act="review-para" title="Ctrl+Enter">Paragraph</button><button data-act="review-doc" title="Ctrl+Shift+Enter">Whole doc</button></span></div>`;
+  h += ordered.map((s) => `<div class="sugg t-${s.type}" data-sid="${s.id}">
+    <div class="shead"><span class="chip c-${s.type}">${TYPE_LABEL[s.type]}</span><button class="link" data-act="show" data-sid="${s.id}">Show</button></div>
+    ${s.type === 'question' ? `<div class="q">“${esc(s.quote)}”</div>` : `<div class="chg"><del>${esc(s.quote)}</del> <span class="arrow">→</span> <ins>${esc(s.replacement) || '<i>remove</i>'}</ins></div>`}
+    <div class="note">${esc(s.note)}</div>
+    <div class="acts2">${s.type === 'question' ? '' : `<button class="primary" data-act="accept" data-sid="${s.id}">Accept</button>`}<button data-act="dismiss" data-sid="${s.id}">Dismiss</button></div></div>`).join('');
+  if (ordered.length > 1) h += `<button class="wide subtle" data-act="dismiss-all">Dismiss all</button>`;
+  h += `<div class="ask"><h4>Ask about the selection or paragraph</h4><textarea id="askq" rows="2" placeholder="Three alternatives for this sentence?"></textarea><button data-act="ask" class="wide">Ask Claude</button>${askAnswer ? `<div class="answer">${esc(askAnswer).replace(/\n/g, '<br>')}</div>` : ''}</div>`;
+  $('#panel').innerHTML = h;
+}
+
+async function askClaude() {
+  const q = $('#askq').value.trim(); if (!q) return;
+  const sel = view.state.selection.main;
+  const focus = sel.empty ? (paragraphAt(sel.head)?.text || '') : view.state.sliceDoc(sel.from, sel.to);
+  askAnswer = 'Thinking…'; renderCowriter();
+  try {
+    askAnswer = await callClaude({
+      model: S.deepModel, maxTokens: 900,
+      system: 'You are a thoughtful writing partner. Answer concisely and concretely, in British English. Respect the author\'s voice. Plain text only, no markdown headings.',
+      user: `PROJECT NOTES:\n${P.style}\n\n${wikiContext(focus) ? 'RELEVANT WIKI:\n' + wikiContext(focus) + '\n\n' : ''}PASSAGE:\n${focus || '(none selected)'}\n\nQUESTION:\n${q}`,
+    });
+  } catch (e) { askAnswer = 'Error: ' + e.message; }
+  renderCowriter();
+}
+
+// ---------- panel clicks ----------
+function panelClick(e) {
+  const b = e.target.closest('[data-act],[data-open],[data-line]'); if (!b) return;
+  if (b.dataset.line) return jumpToLine(+b.dataset.line);
+  if (b.dataset.open) return loadDoc(P.docs[b.dataset.open]);
+  const a = b.dataset.act, sid = b.dataset.sid, v = cur.versions.find((x) => x.id === b.dataset.v);
+  ({
+    settings: openSettings, 'review-para': () => reviewParagraph(true), 'review-doc': reviewDocument,
+    accept: () => acceptSuggestion(sid), dismiss: () => dismissSuggestion(sid), show: () => showSuggestion(sid),
+    'dismiss-all': () => { suggestions = []; pushDecorations(); renderCowriter(); },
+    ask: askClaude, 'save-draft': saveDraftPrompt,
+    compare: () => compareDraft(v), restore: () => restoreDraft(v),
+    'del-draft': () => { if (confirm(`Delete "${v.name}"?`)) { cur.versions = cur.versions.filter((x) => x !== v); persist(); renderDrafts(); } },
+  })[a]?.();
+}
+
+// ---------- modal / settings ----------
+function openModal(html, wide = false) {
+  const m = $('#modal'); m.innerHTML = `<div class="mbox ${wide ? 'wide' : ''}">${html}</div>`; m.classList.add('show');
+}
+function closeModal() { $('#modal').classList.remove('show'); }
+function openSettings() {
+  const opt = (v, cur, label = v) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${label}</option>`;
+  openModal(`<div class="mhead"><b>Settings</b><button data-close>Close</button></div>
+  <div class="form">
+    <h4>Appearance</h4>
+    <label>Theme <select id="s-theme">${opt('slate', S.theme, 'Slate')}${opt('frost', S.theme, 'Frost')}${opt('dusk', S.theme, 'Dusk')}</select></label>
+    <label>Mode <select id="s-mode">${opt('dark', S.mode, 'Dark')}${opt('light', S.mode, 'Light')}</select></label>
+    <label>Font <select id="s-font">${opt('mono', S.font, 'Monospace')}${opt('serif', S.font, 'Serif')}${opt('sans', S.font, 'Sans')}</select></label>
+    <label>Text size <input id="s-size" type="number" min="12" max="28" value="${S.fontSize}"></label>
+    <label>Line width (characters) <input id="s-width" type="number" min="50" max="120" value="${S.width}"></label>
+    <h4>Project notes for the co-writer</h4>
+    <textarea id="s-style" rows="3">${esc(P.style)}</textarea>
+    <h4>Claude connection</h4>
+    <p class="hint">Use your Cloudflare Worker (recommended: your API key stays on the server), or paste an API key, which is stored only in this browser.</p>
+    <label>Worker URL <input id="s-worker" value="${esc(S.workerUrl)}" placeholder="https://folio-claude.yourname.workers.dev"></label>
+    <label>Worker token <input id="s-token" type="password" value="${esc(S.workerToken)}" placeholder="optional shared secret"></label>
+    <label>Or API key <input id="s-key" type="password" value="${esc(S.apiKey)}" placeholder="sk-ant-…"></label>
+    <label>Live suggestions model <input id="s-live" value="${esc(S.liveModel)}"></label>
+    <label>Whole-doc review and Ask model <input id="s-deep" value="${esc(S.deepModel)}"></label>
+    <label class="chk"><input id="s-auto" type="checkbox" ${S.autoReview ? 'checked' : ''}> Review automatically when I pause</label>
+    <label>Pause before reviewing (seconds) <input id="s-delay" type="number" min="1" max="30" value="${S.delay}"></label>
+    <h4>Project</h4>
+    <div class="btnrow"><button data-act2="export-ms">Export manuscript (.md)</button><button data-act2="export-json">Back up project</button><button data-act2="import">Import .md or backup</button></div>
+  </div>`);
+  const live = () => {
+    Object.assign(S, {
+      theme: $('#s-theme').value, mode: $('#s-mode').value, font: $('#s-font').value,
+      fontSize: +$('#s-size').value || 17, width: +$('#s-width').value || 76,
+      workerUrl: $('#s-worker').value.trim(), workerToken: $('#s-token').value.trim(), apiKey: $('#s-key').value.trim(),
+      liveModel: $('#s-live').value.trim() || defaults.liveModel, deepModel: $('#s-deep').value.trim() || defaults.deepModel,
+      autoReview: $('#s-auto').checked, delay: Math.max(1, +$('#s-delay').value || 3),
+    });
+    P.style = $('#s-style').value; persist();
+    saveSettings(); applyTheme(); renderRight();
+  };
+  $('#modal .form').addEventListener('input', live);
+  $('#modal .form').addEventListener('change', live);
+}
+
+function compileManuscript() {
+  let out = `# ${P.title}\n\n`;
+  for (const ch of children(P, null, 'chapter')) {
+    out += `## ${ch.title}\n\n`;
+    if (ch.content.trim()) out += ch.content.trim() + '\n\n';
+    for (const sc of children(P, ch.id, 'scene')) out += sc.content.trim() + '\n\n* * *\n\n';
+  }
+  for (const sc of children(P, null, 'scene')) out += sc.content.trim() + '\n\n* * *\n\n';
+  return out.replace(/\n\* \* \*\n\n$/, '\n');
+}
+function importFiles() {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.multiple = true; inp.accept = '.md,.markdown,.txt,.json';
+  inp.onchange = async () => {
+    for (const f of inp.files) {
+      const text = await f.text();
+      if (f.name.endsWith('.json')) {
+        try {
+          const p = JSON.parse(text); if (!p.docs) throw 0;
+          p.id = uid(); p.title += ' (imported)'; await DB.put(p); projects.push(p); await switchProject(p.id); toast('Project imported');
+        } catch { toast(`${f.name} isn't a Folio backup`); }
+      } else {
+        loadDoc(addDoc(P, { kind: 'scene', title: f.name.replace(/\.(md|markdown|txt)$/i, ''), content: text }));
+      }
+    }
+    persist(); closeModal();
+  };
+  inp.click();
+}
+
+// ---------- projects ----------
+function renderProjectPicker() {
+  $('#project').innerHTML = projects.map((p) => `<option value="${p.id}" ${p.id === P.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('') +
+    `<option value="__new">+ New project…</option><option value="__rename">Rename this project…</option><option value="__delete">Delete this project…</option>`;
+}
+async function switchProject(id) {
+  if (cur && view) cur.content = view.state.doc.toString();
+  if (P) await DB.put(P);
+  P = projects.find((p) => p.id === id); cur = null;
+  S.lastProject = id; saveSettings();
+  renderProjectPicker(); loadDoc(firstDoc());
+}
+async function projectPicked(v) {
+  if (v === '__new') {
+    const t = prompt('Project title', 'New project');
+    if (t) { const p = newProject(t); const c = addDoc(p, { kind: 'chapter', title: 'Chapter 1', order: 1 }); addDoc(p, { kind: 'scene', parent: c.id, title: 'Scene 1', order: 1 }); projects.push(p); await DB.put(p); return switchProject(p.id); }
+  } else if (v === '__rename') {
+    const t = prompt('Rename project', P.title); if (t) { P.title = t; persist(); }
+  } else if (v === '__delete') {
+    if (projects.length > 1 && confirm(`Delete "${P.title}" permanently? Back it up first if unsure.`)) {
+      await DB.del(P.id); projects = projects.filter((p) => p !== P); P = null; return switchProject(projects[0].id);
+    } else if (projects.length === 1) toast("You can't delete your only project");
+  } else return switchProject(v);
+  renderProjectPicker();
+}
+
+// ---------- focus ----------
+function toggleFocus() { document.body.classList.toggle('focus'); view.focus(); }
+
+// ---------- boot ----------
+async function boot() {
+  applyTheme();
+  await DB.open();
+  projects = await DB.all();
+  if (!projects.length) { const p = seedProject(); await DB.put(p); projects = [p]; }
+  P = projects.find((p) => p.id === S.lastProject) || projects[0];
+  if (!P.sessionStart || P.sessionStart.date !== today() || P.sessionStart.words == null) P.sessionStart = { date: today(), words: projectWords(P) };
+  makeEditor();
+  renderProjectPicker();
+  loadDoc(firstDoc());
+  setTab(connected() ? 'cowriter' : 'cowriter');
+
+  $('#tree').addEventListener('click', treeClick);
+  $('#panel').addEventListener('click', panelClick);
+  $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
+  $('#doctitle').addEventListener('input', (e) => { cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
+  $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
+  $('#btn-settings').addEventListener('click', openSettings);
+  $('#btn-focus').addEventListener('click', toggleFocus);
+  $('#btn-draft').addEventListener('click', saveDraftPrompt);
+  $('#modal').addEventListener('click', (e) => {
+    if (e.target.id === 'modal' || e.target.closest('[data-close]')) return closeModal();
+    const a = e.target.closest('[data-act2]')?.dataset.act2;
+    if (a === 'export-ms') download(`${P.title}.md`, compileManuscript());
+    if (a === 'export-json') download(`${P.title} backup ${today()}.json`, JSON.stringify(P, null, 1), 'application/json');
+    if (a === 'import') importFiles();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); document.body.classList.remove('focus'); } });
+  view.dom.addEventListener('keyup', renderStatus);
+  view.dom.addEventListener('mouseup', renderStatus);
+  window.addEventListener('beforeunload', () => { if (P) DB.put(P); });
+}
+boot();
