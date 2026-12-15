@@ -363,7 +363,7 @@ async function syncWikiWords(h) {
   const fresh = [];
   for (const d of Object.values(P.docs)) {
     if (d.kind !== 'wiki') continue;
-    for (const w of d.title.split(/[\s,.;:!?()"“”]+/)) if (w && !importedWiki.has(w)) { importedWiki.add(w); fresh.push(w); }
+    for (const w of namesOf(d).join(' ').split(/[\s,.;:!?()"“”]+/)) if (w && !importedWiki.has(w)) { importedWiki.add(w); fresh.push(w); }
   }
   if (fresh.length) await h.importWords(fresh);
 }
@@ -398,6 +398,140 @@ const wikiLinkDeco = new MatchDecorator({
   regexp: /\[\[([^\]\n]+)\]\]/g,
   decoration: (m) => Decoration.mark({ class: 'cm-wikilink', attributes: { 'data-wiki': m[1] } }),
 });
+// ---------- wiki entities: names, aliases, selection and highlighting ----------
+const namesOf = (d) => [d.title, ...(d.aliases || [])].map((n) => n.trim()).filter(Boolean);
+const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function wikiEntries() { return P ? Object.values(P.docs).filter((d) => d.kind === 'wiki') : []; }
+function entityByName(name) {
+  const n = name.trim().toLowerCase();
+  return wikiEntries().find((d) => namesOf(d).some((x) => x.toLowerCase() === n));
+}
+function nameRegex(names) {
+  const alts = [...names].sort((a, b) => b.length - a.length).map(reEsc).join('|');
+  return alts ? new RegExp(`(?<![\\p{L}\\p{N}])(?:${alts})(?![\\p{L}\\p{N}])`, 'giu') : null;
+}
+function mentions(text, d) {
+  const re = nameRegex(namesOf(d)); if (!re) return [];
+  const out = []; let m;
+  while ((m = re.exec(text))) out.push({ from: m.index, to: m.index + m[0].length });
+  return out;
+}
+const mentionsAny = (text, d) => { const re = nameRegex(namesOf(d)); return !!re && re.test(text); };
+function entityAt(state, pos) {
+  const line = state.doc.lineAt(pos), rel = pos - line.from, t = line.text;
+  const linkRe = /\[\[([^\]\n]+)\]\]/g; let m;
+  while ((m = linkRe.exec(t))) if (rel >= m.index && rel <= m.index + m[0].length) return entityByName(m[1]) || null;
+  for (const d of wikiEntries()) {
+    if (cur && d.id === cur.id) continue;
+    for (const r of mentions(t, d)) if (rel >= r.from && rel <= r.to) return d;
+  }
+  return null;
+}
+const setEntity = StateEffect.define();
+const entityHits = StateField.define({
+  create: () => ({ id: null, deco: Decoration.none }),
+  update(v, tr) {
+    let id = v.id;
+    for (const e of tr.effects) if (e.is(setEntity)) id = e.value;
+    if (!tr.effects.some((e) => e.is(setEntity)) && !tr.docChanged) return v;
+    const d = id && P?.docs[id];
+    if (!d) return { id: null, deco: Decoration.none };
+    const marks = mentions(tr.state.doc.toString(), d).map((r) => Decoration.mark({ class: 'cm-entity-hit' }).range(r.from, r.to));
+    return { id, deco: Decoration.set(marks, true) };
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
+});
+let selectedEntity = null;
+function selectEntity(d, force = false) {
+  const id = d ? d.id : null;
+  if (!force && id === (selectedEntity && selectedEntity.id)) return;
+  selectedEntity = d || null;
+  view.dispatch({ effects: setEntity.of(id) });
+  renderWikiCard();
+}
+function wikiMarkdown(md) {
+  const lines = md.split('\n'), keep = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#{1,6}\s/.test(lines[i])) {
+      let j = i + 1; while (j < lines.length && !lines[j].trim()) j++;
+      if (j >= lines.length || /^#{1,6}\s/.test(lines[j])) continue;
+    }
+    keep.push(lines[i]);
+  }
+  const inline = (x) => esc(x).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\*([^*]+)\*/g, '<i>$1</i>')
+    .replace(/\[\[([^\]]+)\]\]/g, (m, n) => `<a class="wl" data-wiki="${n}">${n}</a>`);
+  const body = keep.join('\n').trim();
+  if (!body) return '';
+  return body.split(/\n{2,}/).map((block) => {
+    const h = /^(#{1,6})\s+(.*)/.exec(block);
+    if (h) return `<h5>${inline(h[2])}</h5>`;
+    if (/^[-*]\s/m.test(block)) return '<ul>' + block.split('\n').map((l) => `<li>${inline(l.replace(/^[-*]\s+/, ''))}</li>`).join('') + '</ul>';
+    return `<p>${block.split('\n').map(inline).join('<br>')}</p>`;
+  }).join('');
+}
+function renderWikiCard() {
+  const el = $('#wikicard'); const d = selectedEntity && P.docs[selectedEntity.id];
+  if (!d) { el.classList.remove('show'); el.innerHTML = ''; return; }
+  const count = view.state.field(entityHits).deco.size;
+  const aka = (d.aliases || []).filter(Boolean);
+  el.innerHTML = `<div class="wchead"><span class="chip">${esc(d.category)}</span><b>${esc(d.title)}</b><button class="link" data-act="wc-open">Open</button><button class="link" data-act="wc-close" title="Close (Esc)">×</button></div>
+    ${aka.length ? `<div class="aka">Also known as ${aka.map(esc).join(', ')}</div>` : ''}
+    <div class="aka">${count} mention${count === 1 ? '' : 's'} highlighted in this document</div>
+    <div class="wcbody">${wikiMarkdown(d.content) || '<p class="hint">No notes yet.</p>'}</div>`;
+  el.classList.add('show');
+}
+
+// ---------- new [[links]] become wiki entries ----------
+const dismissedLinks = new Set();
+let linkTimer = null, pendingLink = null;
+function checkNewLink() {
+  clearTimeout(linkTimer);
+  linkTimer = setTimeout(() => {
+    if (!cur) return;
+    const st = view.state, head = st.selection.main.head, line = st.doc.lineAt(head), rel = head - line.from;
+    const re = /\[\[([^\]\n]+)\]\]/g; let m, found = null;
+    while ((m = re.exec(line.text))) {
+      const end = m.index + m[0].length, name = m[1].trim();
+      if (rel > m.index && rel < end) return;
+      if (end <= rel + 3 && name && !entityByName(name) && !dismissedLinks.has(name.toLowerCase())) found = { name, pos: line.from + m.index };
+    }
+    if (found) showLinkPrompt(found); else hideLinkPrompt();
+  }, 500);
+}
+function showLinkPrompt({ name, pos }) {
+  pendingLink = name;
+  const el = $('#linkprompt');
+  const opts = wikiEntries().sort((a, b) => a.title.localeCompare(b.title)).map((d) => `<option value="${d.id}">${esc(d.title)}</option>`).join('');
+  el.innerHTML = `<div class="lphead">Add <b>${esc(name)}</b> to the wiki</div>
+    <div class="lpcats">${P.categories.map((c) => `<button data-lp="cat" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}<button data-lp="newcat" class="subtle">+ New category</button></div>
+    ${opts ? `<div class="lpalias"><select id="lpalias"><option value="">…or make it another name for</option>${opts}</select></div>` : ''}
+    <div class="lpfoot"><button data-lp="dismiss" class="link">Not now</button></div>`;
+  const c = view.coordsAtPos(pos);
+  el.style.left = Math.min(window.innerWidth - 340, Math.max(8, (c?.left ?? 300))) + 'px';
+  el.style.top = Math.min(window.innerHeight - 220, (c?.bottom ?? 120) + 8) + 'px';
+  el.classList.add('show');
+}
+function hideLinkPrompt() { $('#linkprompt').classList.remove('show'); pendingLink = null; }
+function createFromLink(category) {
+  const name = pendingLink; if (!name) return;
+  if (!P.categories.includes(category)) P.categories.push(category);
+  const d = addDoc(P, { kind: 'wiki', category, title: name, content: wikiTemplate(category) });
+  persist(); renderTree(); hideLinkPrompt(); forceLinting(view);
+  selectEntity(d); toast(`Added ${name} to ${category}`); view.focus(); checkNewLink();
+}
+function linkPromptClick(e) {
+  const b = e.target.closest('[data-lp]'); if (!b) return;
+  const a = b.dataset.lp;
+  if (a === 'cat') createFromLink(b.dataset.cat);
+  if (a === 'newcat') { const c = prompt('New category name (e.g. Factions, Creatures, Events)'); if (c && c.trim()) createFromLink(c.trim()); }
+  if (a === 'dismiss') { dismissedLinks.add((pendingLink || '').toLowerCase()); hideLinkPrompt(); view.focus(); checkNewLink(); }
+}
+function linkAliasPicked(e) {
+  const d = P.docs[e.target.value]; const name = pendingLink; if (!d || !name) return;
+  d.aliases = [...(d.aliases || []), name]; persist(); hideLinkPrompt(); forceLinting(view);
+  selectEntity(d, true); toast(`${name} is now another name for ${d.title}`); view.focus(); checkNewLink();
+}
+
 const wikiLinks = ViewPlugin.fromClass(class {
   constructor(v) { this.decorations = wikiLinkDeco.createDeco(v); }
   update(u) { this.decorations = wikiLinkDeco.updateDeco(u, this.decorations); }
@@ -416,7 +550,7 @@ function wikiCompletion(ctx) {
   if (!m || !P) return null;
   return {
     from: m.from + 2,
-    options: Object.values(P.docs).filter((d) => d.kind === 'wiki').map((d) => ({ label: d.title, detail: d.category, apply: d.title + ']]' })),
+    options: wikiEntries().flatMap((d) => namesOf(d).map((n, i) => ({ label: n, detail: i ? '→ ' + d.title : d.category, apply: n + ']]' }))),
     validFor: /^[^\]\n]*$/,
   };
 }
@@ -452,6 +586,7 @@ const editorTheme = EditorView.theme({
   '.cm-tooltip': { backgroundColor: 'var(--panel2)', color: 'var(--fg)', border: '1px solid var(--line)' },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--sel)', color: 'var(--fg)' },
   '.cm-panels': { backgroundColor: 'var(--panel2)', color: 'var(--fg)' },
+  '.cm-entity-hit': { backgroundColor: 'color-mix(in srgb, var(--heading) 22%, transparent)', borderRadius: '3px', boxShadow: '0 0 0 1px color-mix(in srgb, var(--heading) 45%, transparent)' },
   '.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy var(--error)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
   '.cm-lintRange-warning': { backgroundImage: 'none', textDecoration: 'underline wavy var(--accent)', textDecorationSkipInk: 'none', textUnderlineOffset: '4px' },
   '.cm-lintRange-info': { backgroundImage: 'none', textDecoration: 'underline dotted var(--markup)', textUnderlineOffset: '4px' },
@@ -509,7 +644,7 @@ function baseExtensions() {
       { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
       ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...lintKeymap, indentWithTab,
     ]),
-    wrapSelection, wikiLinks, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
+    wrapSelection, wikiLinks, entityHits, suggField, editorTheme, editable.of(EditorView.editable.of(true)),
     linter(harperSource, { delay: 500 }), nativeSpell.of(nativeSpellExt()),
     EditorView.updateListener.of(onEditorUpdate),
   ];
@@ -522,6 +657,12 @@ function loadDoc(doc) {
   view.setState(EditorState.create({ doc: doc.content, extensions: baseExtensions() }));
   $('#doctitle').value = doc.title;
   $('#dockind').textContent = doc.kind === 'wiki' ? doc.category : doc.kind === 'chapter' ? 'Chapter notes' : 'Scene';
+  hideLinkPrompt();
+  const wb = $('#wikibar'); wb.classList.toggle('show', doc.kind === 'wiki');
+  if (doc.kind === 'wiki') $('#aliases').value = (doc.aliases || []).join(', ');
+  if (selectedEntity && !P.docs[selectedEntity.id]) selectedEntity = null;
+  if (selectedEntity) view.dispatch({ effects: setEntity.of(selectedEntity.id) });
+  renderWikiCard();
   renderTree(); renderStatus(); renderRight();
   view.focus();
 }
@@ -538,6 +679,12 @@ function onEditorUpdate(u) {
   }
   if (u.docChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(setSugg)))) syncSuggestionList();
   if (u.selectionSet && rightTab === 'outline') highlightOutline();
+  if (u.selectionSet && u.transactions.some((tr) => tr.isUserEvent('select'))) {
+    const d = entityAt(u.state, u.state.selection.main.head);
+    if (d && d.id !== cur?.id) selectEntity(d);
+  }
+  if (u.docChanged && selectedEntity) queueMicrotask(renderWikiCard);
+  if (u.docChanged && u.transactions.some((tr) => tr.isUserEvent('input'))) checkNewLink();
 }
 
 // ---------- tree ----------
@@ -610,7 +757,7 @@ function firstDoc() {
   return m.find((d) => d.kind === 'scene') || m[0] || Object.values(P.docs)[0] || addDoc(P, { kind: 'scene', title: 'Scene 1' });
 }
 function openWikiByName(name) {
-  const d = Object.values(P.docs).find((x) => x.kind === 'wiki' && x.title.toLowerCase() === name.toLowerCase());
+  const d = entityByName(name);
   if (d) return loadDoc(d);
   const cat = prompt(`No wiki entry called "${name}". Create it in which category?\n${P.categories.join(', ')}`, P.categories[0]);
   if (cat) { if (!P.categories.includes(cat)) P.categories.push(cat); persist(); loadDoc(addDoc(P, { kind: 'wiki', category: cat, title: name, content: wikiTemplate(cat) })); }
@@ -670,11 +817,10 @@ function renderRefs() {
   const text = view.state.doc.toString();
   const lower = text.toLowerCase();
   const wiki = Object.values(P.docs).filter((d) => d.kind === 'wiki' && d.id !== cur.id);
-  const mentioned = wiki.filter((w) => lower.includes(w.title.toLowerCase()));
+  const mentioned = wiki.filter((w) => mentionsAny(text, w));
   let backlinks = [];
   if (cur.kind === 'wiki') {
-    const name = cur.title.toLowerCase();
-    backlinks = Object.values(P.docs).filter((d) => d.id !== cur.id && d.content.toLowerCase().includes(name));
+    backlinks = Object.values(P.docs).filter((d) => d.id !== cur.id && mentionsAny(d.content, cur));
   }
   const card = (d) => {
     const summary = d.content.replace(/^#+.*$/gm, '').replace(/\[\[|\]\]/g, '').trim().slice(0, 140);
@@ -788,8 +934,8 @@ function previousParagraph(from) {
 }
 function wikiContext(text) {
   const lower = text.toLowerCase();
-  return Object.values(P.docs).filter((d) => d.kind === 'wiki' && lower.includes(d.title.toLowerCase()))
-    .slice(0, 6).map((d) => `- ${d.title} (${d.category}): ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+  return wikiEntries().filter((d) => mentionsAny(text, d))
+    .slice(0, 6).map((d) => `- ${d.title}${(d.aliases || []).length ? ' (also called ' + d.aliases.join(', ') + ')' : ''} [${d.category}]: ${d.content.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
 }
 
 const REVIEW_SYSTEM = (max) => `You are a quiet co-writer inside a prose editor, like a code assistant but for creative writing.
@@ -1111,6 +1257,15 @@ async function boot() {
   $('#doctitle').addEventListener('input', (e) => { cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
   $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
   $('#btn-settings').addEventListener('click', openSettings);
+  $('#aliases').addEventListener('input', (e) => { cur.aliases = e.target.value.split(',').map((x) => x.trim()).filter(Boolean); persist(); if (selectedEntity) selectEntity(selectedEntity, true); forceLinting(view); });
+  $('#linkprompt').addEventListener('click', linkPromptClick);
+  $('#linkprompt').addEventListener('change', (e) => { if (e.target.id === 'lpalias') linkAliasPicked(e); });
+  $('#wikicard').addEventListener('click', (e) => {
+    const a = e.target.closest('[data-act]')?.dataset.act, wl = e.target.closest('.wl');
+    if (a === 'wc-open' && selectedEntity) loadDoc(P.docs[selectedEntity.id]);
+    if (a === 'wc-close') selectEntity(null);
+    if (wl) { const d = entityByName(wl.dataset.wiki); if (d) selectEntity(d); }
+  });
   $('#checkstate').addEventListener('click', () => { openLintPanel(view); });
   $('#btn-focus').addEventListener('click', toggleFocus);
   $('#btn-draft').addEventListener('click', saveDraftPrompt);
@@ -1122,7 +1277,7 @@ async function boot() {
     if (a === 'import') importFiles();
     if (a === 'test-conn') testConnection();
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); document.body.classList.remove('focus'); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if ($('#modal').classList.contains('show')) closeModal(); else if (pendingLink) hideLinkPrompt(); else if (selectedEntity) selectEntity(null); else document.body.classList.remove('focus'); } });
   view.dom.addEventListener('keyup', renderStatus);
   view.dom.addEventListener('mouseup', renderStatus);
   window.addEventListener('beforeunload', () => { if (P) DB.put(P); });

@@ -49,8 +49,18 @@ aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line)}
 .row.cat .t{color:var(--accent);font-size:13px}
 .row.indent{padding-left:24px}
 .row.wiki .t{font-size:13px}
-main{overflow:hidden;position:relative}
-#editor{height:100%;overflow:hidden}
+main{overflow:hidden;position:relative;display:flex;flex-direction:column}
+#editor{flex:1;min-height:0}
+#wikibar{display:none;align-items:center;gap:10px;padding:8px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+#wikibar.show{display:flex}#wikibar input{flex:1;max-width:560px;padding:4px 8px}
+#wikicard{display:none;border-top:1px solid var(--line);max-height:48%;overflow:auto;padding:10px 12px 14px;background:var(--panel)}
+#wikicard.show{display:block}
+.wchead{display:flex;align-items:center;gap:8px}.wchead b{flex:1;color:var(--heading)}
+.aka{font-size:12px;color:var(--dim);margin-top:3px}
+.wcbody{font-size:13px;margin-top:6px}.wcbody h5{margin:10px 0 2px;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);font-weight:600}
+.wcbody p{margin:2px 0 6px}.wcbody ul{margin:2px 0 6px;padding-left:18px}
+.wl{color:var(--link);cursor:pointer;text-decoration:underline dotted}
+#editor{overflow:hidden}
 #editor .cm-editor{height:100%;outline:none}
 .cm-wikilink{color:var(--link);text-decoration:underline dotted;text-underline-offset:3px;cursor:pointer}
 .cm-sugg{text-decoration:underline wavy;text-decoration-skip-ink:none;text-underline-offset:4px}
@@ -100,6 +110,10 @@ footer button.link{font:inherit;color:var(--dim)}footer{grid-column:1/-1;display
 .form label.chk{justify-content:flex-start}
 .mpick{width:100%;margin:2px 0 4px}.minfo{margin:2px 0 10px;font-size:12px}.mstat b{font-weight:400;letter-spacing:1px;color:var(--accent)}.btnrow{display:flex;gap:6px;flex-wrap:wrap}
 .diff{font-family:var(--efont);font-size:15px;line-height:1.8;white-space:pre-wrap;padding:8px 4px}
+#linkprompt{position:fixed;display:none;z-index:40;width:330px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+#linkprompt.show{display:block}.lphead{font-size:13px;margin-bottom:8px}.lphead b{color:var(--heading)}
+.lpcats{display:flex;flex-wrap:wrap;gap:6px}.lpcats button{font-size:12px;padding:3px 9px}
+.lpalias{margin-top:8px}.lpalias select{width:100%;font-size:12px}.lpfoot{text-align:right;margin-top:6px}
 #toast{position:fixed;bottom:44px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--panel2);border:1px solid var(--line);padding:8px 16px;border-radius:8px;opacity:0;transition:.25s;pointer-events:none;z-index:60}
 #toast.show{opacity:1;transform:translateX(-50%)}
 body.focus .app{grid-template-columns:0 minmax(0,1fr) 0;grid-template-rows:0 minmax(0,1fr) 0}
@@ -122,7 +136,7 @@ body.focus .cm-gutters{opacity:.35}
     <button id="btn-settings" title="Settings">Settings</button>
   </header>
   <aside id="tree"></aside>
-  <main><div id="editor"></div></main>
+  <main><div id="wikibar"><span>Also known as</span><input id="aliases" placeholder="Other names used in the text, separated by commas (e.g. Mr Irving, Samuel)"></div><div id="editor"></div></main>
   <aside id="right">
     <div id="tabs">
       <button data-tab="cowriter"><span id="cwdot" class="dot"></span>Co-writer</button>
@@ -131,11 +145,13 @@ body.focus .cm-gutters{opacity:.35}
       <button data-tab="drafts">Drafts</button>
     </div>
     <div id="panel"></div>
+    <div id="wikicard"></div>
   </aside>
   <footer><span><span id="stat"></span> · <button id="checkstate" class="link" title="Show all issues (Ctrl+Shift+M)">Checks</button></span><span><span id="savestate">Saved</span> · <span id="syncstate">Sync off</span> · Ctrl+Enter review · Ctrl+S draft · Ctrl+F find</span></footer>
 </div>
 <div id="modal"></div>
 <div id="toast"></div>
+<div id="linkprompt"></div>
 <script>/*APP*/</script>
 </body>
 </html>
