@@ -51,10 +51,12 @@ const SETTINGS_KEY = 'folio.settings';
 const defaults = {
   theme: 'slate', mode: 'dark', font: 'mono', fontSize: 17, width: 76,
   workerUrl: '', workerToken: '', apiKey: '',
-  liveModel: 'claude-haiku-5-5', deepModel: 'claude-sonnet-5-5',
-  autoReview: true, delay: 3, lastProject: null,
+  liveProvider: 'workers-ai', liveModel: '@cf/google/gemma-4-26b-a4b-it',
+  deepProvider: 'claude', deepModel: 'claude-sonnet-5-5',
+  autoReview: true, delay: 5, lastProject: null, v: 2,
 };
 let S = { ...defaults, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')) };
+if (S.v !== 2) Object.assign(S, { v: 2, liveProvider: defaults.liveProvider, liveModel: defaults.liveModel, deepProvider: 'claude', delay: 5 });
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
 
 // ---------- themes ----------
@@ -256,7 +258,8 @@ function onEditorUpdate(u) {
     autoVersion(cur);
     persist(); renderStatus();
     if (rightTab === 'outline') renderOutline();
-    scheduleReview();
+    const newPara = u.transactions.some((tr) => tr.isUserEvent('input') && (() => { let nl = false; tr.changes.iterChanges((a, b, c, d, ins) => { if (ins.toString().includes('\n')) nl = true; }); return nl; })());
+    newPara ? reviewSoon() : scheduleReview();
   }
   if (u.docChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(setSugg)))) syncSuggestionList();
   if (u.selectionSet && rightTab === 'outline') highlightOutline();
@@ -457,20 +460,35 @@ let inflight = null;
 let cwStatus = 'idle';
 let askAnswer = '';
 
-function connected() { return !!(S.workerUrl || S.apiKey); }
+function canUse(tier) {
+  const prov = S[tier + 'Provider'];
+  return prov === 'workers-ai' ? !!S.workerUrl : !!(S.workerUrl || S.apiKey);
+}
+function connected() { return canUse('live') || canUse('deep'); }
+const workerBase = () => S.workerUrl.replace(/\/+$/, '');
+const workerHeaders = () => ({ 'content-type': 'application/json', ...(S.workerToken ? { 'x-folio-token': S.workerToken } : {}) });
 
-async function callClaude({ model, system, user, maxTokens = 900, signal }) {
+async function callModel({ tier, system, user, maxTokens = 900, signal, json = false }) {
+  const provider = S[tier + 'Provider'], model = S[tier + 'Model'];
+  let res, data;
+  if (provider === 'workers-ai') {
+    if (!S.workerUrl) throw new Error('Add your Worker URL in Settings');
+    res = await fetch(workerBase() + '/cf', { method: 'POST', signal, headers: workerHeaders(),
+      body: JSON.stringify({ model, system, user, max_tokens: maxTokens, json }) });
+    data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error?.message || `Workers AI request failed (${res.status})`);
+    return data.text || '';
+  }
   const body = JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] });
-  let res;
   if (S.workerUrl) {
-    res = await fetch(S.workerUrl, { method: 'POST', signal, headers: { 'content-type': 'application/json', ...(S.workerToken ? { 'x-folio-token': S.workerToken } : {}) }, body });
+    res = await fetch(workerBase(), { method: 'POST', signal, headers: workerHeaders(), body });
   } else {
     res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST', signal, body,
       headers: { 'content-type': 'application/json', 'x-api-key': S.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
     });
   }
-  const data = await res.json().catch(() => ({}));
+  data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error?.message || `Request failed (${res.status})`);
   return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
 }
@@ -514,33 +532,38 @@ function buildUser(target, prev) {
 
 function scheduleReview() {
   clearTimeout(reviewTimer);
-  if (!S.autoReview || !connected() || !cur) return;
+  if (!S.autoReview || !canUse('live') || !cur) return;
   reviewTimer = setTimeout(() => reviewParagraph(false), S.delay * 1000);
+}
+function reviewSoon() {
+  clearTimeout(reviewTimer);
+  if (!S.autoReview || !canUse('live') || !cur) return;
+  reviewTimer = setTimeout(() => reviewParagraph(false), 400);
 }
 
 async function reviewParagraph(manual) {
-  if (!connected()) { if (manual) { setTab('cowriter'); toast('Connect Claude in Settings first'); } return; }
+  if (!canUse('live')) { if (manual) { setTab('cowriter'); toast('Add your Worker URL in Settings first'); } return; }
   const para = paragraphAt(view.state.selection.main.head);
   if (!para || words(para.text) < 6) { if (manual) toast('Put the cursor in a paragraph to review'); return; }
   if (!manual && para.text === lastReviewed) return;
   lastReviewed = para.text;
-  await runReview({ model: S.liveModel, target: para.text, range: para, prev: previousParagraph(para.from), max: 4 });
+  await runReview({ tier: 'live', target: para.text, range: para, prev: previousParagraph(para.from), max: 4 });
 }
 
 async function reviewDocument() {
-  if (!connected()) { setTab('cowriter'); toast('Connect Claude in Settings first'); return; }
+  if (!canUse('deep')) { setTab('cowriter'); toast('Connect Claude in Settings first'); return; }
   const text = view.state.doc.toString();
   if (!text.trim()) return;
-  await runReview({ model: S.deepModel, target: text, range: { from: 0, to: text.length }, prev: '', max: 12, maxTokens: 2500 });
+  await runReview({ tier: 'deep', target: text, range: { from: 0, to: text.length }, prev: '', max: 12, maxTokens: 2500 });
 }
 
-async function runReview({ model, target, range, prev, max, maxTokens }) {
+async function runReview({ tier, target, range, prev, max, maxTokens }) {
   inflight?.abort();
   const ctrl = new AbortController(); inflight = ctrl;
   const docId = cur.id;
   setCw('thinking');
   try {
-    const out = await callClaude({ model, system: REVIEW_SYSTEM(max), user: buildUser(target, prev), maxTokens, signal: ctrl.signal });
+    const out = await callModel({ tier, system: REVIEW_SYSTEM(max), user: buildUser(target, prev), maxTokens, signal: ctrl.signal, json: true });
     if (ctrl.signal.aborted || !cur || cur.id !== docId) return;
     const json = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
     const doc = view.state.doc;
@@ -601,11 +624,11 @@ function showSuggestion(id) {
 const TYPE_LABEL = { tense: 'Tense', word: 'Word choice', phrasing: 'Phrasing', grammar: 'Grammar', consistency: 'Consistency', question: 'Question' };
 function renderCowriter() {
   if (!connected()) {
-    $('#panel').innerHTML = `<p class="hint">The co-writer reviews the paragraph you're working on whenever you pause, and suggests fixes for tense, word choice and phrasing, or asks a question.</p><button class="primary wide" data-act="settings">Connect Claude</button>`;
+    $('#panel').innerHTML = `<p class="hint">The co-writer reviews the paragraph you're working on whenever you pause, and suggests fixes for tense, word choice and phrasing, or asks a question.</p><button class="primary wide" data-act="settings">Connect the co-writer</button>`;
     return;
   }
   const ordered = [...suggestions].sort((a, b) => (liveRange(a.id)?.from ?? 0) - (liveRange(b.id)?.from ?? 0));
-  const status = cwStatus === 'thinking' ? 'Reading…' : cwStatus === 'error' ? `Couldn't review: ${esc(cwStatus_msg)}` : cwStatus === 'clean' && !ordered.length ? 'Looks good. Nothing to suggest.' : S.autoReview ? `Reviews after ${S.delay}s pause` : 'Auto-review off';
+  const status = cwStatus === 'thinking' ? 'Reading…' : cwStatus === 'error' ? `Couldn't review: ${esc(cwStatus_msg)}` : cwStatus === 'clean' && !ordered.length ? 'Looks good. Nothing to suggest.' : S.autoReview ? `${S.liveProvider === 'workers-ai' ? 'Workers AI' : 'Claude'} · after a paragraph or ${S.delay}s pause` : 'Auto-review off';
   let h = `<div class="cwbar"><span class="cwstat ${cwStatus}">${status}</span><span class="acts2"><button data-act="review-para" title="Ctrl+Enter">Paragraph</button><button data-act="review-doc" title="Ctrl+Shift+Enter">Whole doc</button></span></div>`;
   h += ordered.map((s) => `<div class="sugg t-${s.type}" data-sid="${s.id}">
     <div class="shead"><span class="chip c-${s.type}">${TYPE_LABEL[s.type]}</span><button class="link" data-act="show" data-sid="${s.id}">Show</button></div>
@@ -623,8 +646,8 @@ async function askClaude() {
   const focus = sel.empty ? (paragraphAt(sel.head)?.text || '') : view.state.sliceDoc(sel.from, sel.to);
   askAnswer = 'Thinking…'; renderCowriter();
   try {
-    askAnswer = await callClaude({
-      model: S.deepModel, maxTokens: 900,
+    askAnswer = await callModel({
+      tier: 'deep', maxTokens: 900,
       system: 'You are a thoughtful writing partner. Answer concisely and concretely, in British English. Respect the author\'s voice. Plain text only, no markdown headings.',
       user: `PROJECT NOTES:\n${P.style}\n\n${wikiContext(focus) ? 'RELEVANT WIKI:\n' + wikiContext(focus) + '\n\n' : ''}PASSAGE:\n${focus || '(none selected)'}\n\nQUESTION:\n${q}`,
     });
@@ -665,25 +688,37 @@ function openSettings() {
     <label>Line width (characters) <input id="s-width" type="number" min="50" max="120" value="${S.width}"></label>
     <h4>Project notes for the co-writer</h4>
     <textarea id="s-style" rows="3">${esc(P.style)}</textarea>
-    <h4>Claude connection</h4>
-    <p class="hint">Use your Cloudflare Worker (recommended: your API key stays on the server), or paste an API key, which is stored only in this browser.</p>
+    <h4>Connection</h4>
+    <p class="hint">Your folio-claude Worker handles both Cloudflare's open models and Claude, so no keys live in this page.</p>
     <label>Worker URL <input id="s-worker" value="${esc(S.workerUrl)}" placeholder="https://folio-claude.yourname.workers.dev"></label>
-    <label>Worker token <input id="s-token" type="password" value="${esc(S.workerToken)}" placeholder="optional shared secret"></label>
-    <label>Or API key <input id="s-key" type="password" value="${esc(S.apiKey)}" placeholder="sk-ant-…"></label>
-    <label>Live suggestions model <input id="s-live" value="${esc(S.liveModel)}"></label>
-    <label>Whole-doc review and Ask model <input id="s-deep" value="${esc(S.deepModel)}"></label>
+    <label>Worker token <input id="s-token" type="password" value="${esc(S.workerToken)}" placeholder="your FOLIO_TOKEN"></label>
+    <label>Claude API key (only if not using the Worker) <input id="s-key" type="password" value="${esc(S.apiKey)}" placeholder="sk-ant-…"></label>
+    <h4>Live co-writing (constant, as you write)</h4>
+    <label>Provider <select id="s-livep">${opt('workers-ai', S.liveProvider, 'Cloudflare Workers AI (free allowance)')}${opt('claude', S.liveProvider, 'Claude')}</select></label>
+    <label>Model <input id="s-live" value="${esc(S.liveModel)}"></label>
+    <h4>Serious review (whole document and Ask)</h4>
+    <label>Provider <select id="s-deepp">${opt('claude', S.deepProvider, 'Claude')}${opt('workers-ai', S.deepProvider, 'Cloudflare Workers AI')}</select></label>
+    <label>Model <input id="s-deep" value="${esc(S.deepModel)}"></label>
+    <p class="hint">Workers AI models on the free plan include @cf/google/gemma-4-26b-a4b-it (default, fast), @cf/zai-org/glm-4.7-flash and @cf/nvidia/nemotron-3-120b-a12b (bigger, slower). Claude models: claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5.</p>
     <label class="chk"><input id="s-auto" type="checkbox" ${S.autoReview ? 'checked' : ''}> Review automatically when I pause</label>
     <label>Pause before reviewing (seconds) <input id="s-delay" type="number" min="1" max="30" value="${S.delay}"></label>
     <h4>Project</h4>
     <div class="btnrow"><button data-act2="export-ms">Export manuscript (.md)</button><button data-act2="export-json">Back up project</button><button data-act2="import">Import .md or backup</button></div>
   </div>`);
   const live = () => {
+    for (const [ps, ms, cf, cl] of [['#s-livep', '#s-live', '@cf/google/gemma-4-26b-a4b-it', 'claude-haiku-5-5'], ['#s-deepp', '#s-deep', '@cf/nvidia/nemotron-3-120b-a12b', 'claude-sonnet-5-5']]) {
+      const isCf = $(ps).value === 'workers-ai', m = $(ms).value.trim();
+      if (isCf && !m.startsWith('@cf/')) $(ms).value = cf;
+      if (!isCf && m.startsWith('@cf/')) $(ms).value = cl;
+    }
     Object.assign(S, {
       theme: $('#s-theme').value, mode: $('#s-mode').value, font: $('#s-font').value,
       fontSize: +$('#s-size').value || 17, width: +$('#s-width').value || 76,
       workerUrl: $('#s-worker').value.trim(), workerToken: $('#s-token').value.trim(), apiKey: $('#s-key').value.trim(),
-      liveModel: $('#s-live').value.trim() || defaults.liveModel, deepModel: $('#s-deep').value.trim() || defaults.deepModel,
-      autoReview: $('#s-auto').checked, delay: Math.max(1, +$('#s-delay').value || 3),
+      liveProvider: $('#s-livep').value, deepProvider: $('#s-deepp').value,
+      liveModel: $('#s-live').value.trim() || ($('#s-livep').value === 'workers-ai' ? '@cf/google/gemma-4-26b-a4b-it' : 'claude-haiku-5-5'),
+      deepModel: $('#s-deep').value.trim() || ($('#s-deepp').value === 'workers-ai' ? '@cf/nvidia/nemotron-3-120b-a12b' : 'claude-sonnet-5-5'),
+      autoReview: $('#s-auto').checked, delay: Math.max(1, +$('#s-delay').value || 5),
     });
     P.style = $('#s-style').value; persist();
     saveSettings(); applyTheme(); renderRight();
