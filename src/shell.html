@@ -51,6 +51,28 @@ aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line)}
 .row.wiki .t{font-size:13px}
 main{overflow:hidden;position:relative;display:flex;flex-direction:column}
 #editor{flex:1;min-height:0}
+#scenebar{display:none;align-items:center;gap:10px;padding:6px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+#scenebar.show{display:flex}#sb-syn{flex:1;font-size:12px;padding:3px 8px;background:transparent;border-color:transparent}#sb-syn:hover,#sb-syn:focus{border-color:var(--line);background:var(--panel2)}#sb-status{font-size:12px;padding:2px 6px}
+.seg{display:flex;background:var(--panel2);border-radius:7px;padding:2px;gap:2px}.seg button{border:none;padding:3px 12px;font-size:13px;border-radius:5px;color:var(--dim)}.seg button.on{background:var(--sel);color:var(--fg)}
+#planview{display:none;flex:1;overflow:auto}
+body.planmode #planview{display:block}body.planmode #editor,body.planmode #scenebar,body.planmode #wikibar,body.planmode #btn-draft,body.planmode #btn-review{display:none!important}
+.planinner{max-width:1100px;margin:0 auto;padding:22px 28px 80px}
+.phead{margin-bottom:14px}.phead>div>b{font-size:18px;color:var(--heading);margin-right:12px}.pcfoot .pwc{white-space:nowrap}.phead .hint{margin:6px 0 0;max-width:720px}
+.pwc{font-size:12px;color:var(--dim)}
+.pch{margin:22px 0 10px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.pchhead{display:flex;align-items:center;gap:10px}.pnum{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim)}
+.pchtitle{font-size:16px;font-weight:600;color:var(--heading);background:transparent;border-color:transparent;min-width:220px}.pchtitle:hover,.pchtitle:focus{border-color:var(--line);background:var(--panel2)}
+.pch .sp,.pcfoot .sp{flex:1}
+.pchsyn{margin:8px 0 10px;font-size:13px;background:transparent;border-color:transparent}.pchsyn:hover,.pchsyn:focus{border-color:var(--line);background:var(--panel2)}
+.pcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.pcard{background:var(--bg);border:1px solid var(--line);border-top:3px solid var(--markup);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+.pcard.st-drafting{border-top-color:var(--accent)}.pcard.st-revised{border-top-color:var(--em)}.pcard.st-done{border-top-color:var(--heading)}
+.pchead{display:flex;align-items:center;gap:6px}.ptitle{flex:1;font-weight:600;background:transparent;border-color:transparent;padding:2px 4px}.ptitle:hover,.ptitle:focus{border-color:var(--line)}
+.pcard textarea{font-size:12.5px;background:transparent;border-color:transparent;resize:vertical;font-family:var(--efont)}.pcard textarea:hover,.pcard textarea:focus{border-color:var(--line);background:var(--panel2)}
+.pcfoot{display:flex;align-items:center;gap:6px}.pcfoot select{font-size:11px;padding:1px 4px}
+button.small{font-size:12px;padding:2px 10px}
+.padd{border:1px dashed var(--line);color:var(--dim);min-height:60px;border-radius:8px}.padd:hover{color:var(--fg)}.padd.wide{width:100%;margin-top:16px;min-height:44px}
+.sdot{width:8px;height:8px;border-radius:50%;background:var(--markup);flex:none}.sdot.st-drafting{background:var(--accent)}.sdot.st-revised{background:var(--em)}.sdot.st-done{background:var(--heading)}
 #wikibar{display:none;padding:8px 18px;max-height:30%;overflow:auto;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
 #wikibar.show{display:block}#wikibar .wbtitle{margin-bottom:4px}#aliasadd{width:320px;padding:3px 8px;margin-top:4px}.arow{display:flex;align-items:center;gap:8px;margin:3px 0}.atag{display:inline-block;background:var(--sel);color:var(--fg);border-radius:12px;padding:2px 10px;font-size:12px;min-width:90px}.anote{flex:1;max-width:420px;padding:2px 8px;font-size:12px;background:transparent;border-color:transparent}.anote:hover,.anote:focus{border-color:var(--line);background:var(--panel2)}
 #wikicard{display:none;border-top:1px solid var(--line);flex:0 0 58%;min-height:0;flex-direction:column;background:var(--panel)}
@@ -179,6 +201,7 @@ body.focus .cm-gutters{opacity:.35}
 <div class="app">
   <header>
     <span class="brand"><svg width="22" height="22" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1C1F26"/><rect x="10" y="14" width="28" height="38" rx="3" fill="#D8DEE9"/><rect x="10" y="14" width="6" height="38" rx="2" fill="#81A1C1"/><path d="M21 25h11M21 31h11M21 37h7" stroke="#4C566A" stroke-width="2.4" stroke-linecap="round"/><g transform="translate(22 6) scale(1.65)" stroke-linecap="round" stroke-linejoin="round"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z" fill="#E5C07B" stroke="#1C1F26" stroke-width="1.6"/><path d="M16 8 2 22M17.5 15H9" stroke="#1C1F26" stroke-width="1.6" fill="none"/></g></svg><span>FOLIO</span></span>
+    <div id="modeswitch" class="seg"><button data-mode="plan" title="Plan chapters and scenes (Ctrl+Shift+O)">Plan</button><button data-mode="write" class="on" title="Write the selected scene">Write</button></div>
     <select id="project" title="Projects"></select>
     <span class="sp"></span>
     <span id="dockind"></span>
@@ -190,7 +213,7 @@ body.focus .cm-gutters{opacity:.35}
     <button id="btn-settings" title="Settings">Settings</button>
   </header>
   <aside id="tree"></aside>
-  <main><div id="wikibar"><div class="wbtitle">Also known as</div><div id="aliaslist"></div><input id="aliasadd" placeholder="Add another name and press Enter"></div><div id="editor"></div></main>
+  <main><div id="scenebar"><span class="sbl">Scene plan</span><input id="sb-syn" placeholder="What happens in this scene? (shown on its card in Plan)"><select id="sb-status"><option value="idea">Idea</option><option value="drafting">Drafting</option><option value="revised">Revised</option><option value="done">Done</option></select></div><div id="planview"></div><div id="wikibar"><div class="wbtitle">Also known as</div><div id="aliaslist"></div><input id="aliasadd" placeholder="Add another name and press Enter"></div><div id="editor"></div></main>
   <aside id="right">
     <div id="tabs">
       <button data-tab="cowriter"><span id="cwdot" class="dot"></span>Co-writer</button>

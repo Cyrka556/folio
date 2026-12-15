@@ -654,6 +654,7 @@ function baseExtensions() {
       { key: 'Mod-Shift-Enter', run: () => { reviewDocument(); return true; } },
       { key: 'Mod-s', run: () => { saveDraftPrompt(); return true; } },
       { key: 'Mod-.', run: () => { toggleFocus(); return true; } },
+      { key: 'Mod-Shift-o', run: () => { enterPlan(cur?.parent); return true; } },
       { key: 'Mod-Shift-p', run: () => { openBook(); return true; } },
       ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...lintKeymap, indentWithTab,
     ]),
@@ -664,12 +665,17 @@ function baseExtensions() {
 }
 
 function loadDoc(doc) {
+  if (doc && doc.kind === 'chapter') return enterPlan(doc.id);
   if (cur && view) cur.content = view.state.doc.toString();
   cur = doc;
+  setMode('write', false);
   suggestions = []; lastReviewed = '';
   view.setState(EditorState.create({ doc: doc.content, extensions: baseExtensions() }));
   $('#doctitle').value = doc.title;
-  $('#dockind').textContent = doc.kind === 'wiki' ? doc.category : doc.kind === 'chapter' ? 'Chapter notes' : 'Scene';
+  const parentCh = doc.parent && P.docs[doc.parent];
+  $('#dockind').textContent = doc.kind === 'wiki' ? doc.category : parentCh ? parentCh.title : 'Scene';
+  $('#scenebar').classList.toggle('show', doc.kind === 'scene');
+  if (doc.kind === 'scene') { $('#sb-syn').value = doc.synopsis || ''; $('#sb-status').value = doc.status || 'idea'; }
   hideLinkPrompt();
   const wb = $('#wikibar'); wb.classList.toggle('show', doc.kind === 'wiki');
   if (doc.kind === 'wiki') renderAliases();
@@ -703,10 +709,11 @@ function onEditorUpdate(u) {
 // ---------- tree ----------
 function renderTree() {
   const el = $('#tree');
-  let h = `<div class="sect"><span>Manuscript</span><span class="acts"><button data-act="add-chapter" title="New chapter">+ ch</button><button data-act="add-scene-root" title="New scene">+ sc</button></span></div>`;
-  const row = (d, cls, extra = '') => `<div class="row ${cls} ${cur && cur.id === d.id ? 'on' : ''}" data-id="${d.id}"><span class="t">${esc(d.title)}</span><span class="wc">${words(d.content) || ''}</span><span class="acts">${extra}<button data-act="up" title="Move up">↑</button><button data-act="down" title="Move down">↓</button><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">×</button></span></div>`;
+  let h = `<div class="sect"><span>Manuscript</span><span class="acts"><button data-act="add-chapter" title="New chapter">+ chapter</button><button data-act="add-scene-root" title="New scene outside a chapter">+ scene</button></span></div>`;
+  const row = (d, cls, extra = '') => `<div class="row ${cls} ${cur && cur.id === d.id && mode === 'write' ? 'on' : ''}" data-id="${d.id}" ${d.synopsis ? `title="${esc(d.synopsis)}"` : ''}>${d.kind === 'scene' ? `<span class="sdot st-${d.status || 'idea'}"></span>` : ''}<span class="t">${esc(d.title)}</span><span class="wc">${words(d.content) || ''}</span><span class="acts">${extra}<button data-act="up" title="Move up">↑</button><button data-act="down" title="Move down">↓</button><button data-act="rename" title="Rename">✎</button><button data-act="delete" title="Delete">×</button></span></div>`;
   for (const ch of children(P, null, 'chapter')) {
-    h += row(ch, 'chapter', `<button data-act="add-scene" title="New scene in chapter">+</button>`);
+    const n = children(P, ch.id, 'scene').reduce((a, sc) => a + words(sc.content), 0);
+    h += row({ ...ch, content: '' }, 'chapter', `<button data-act="add-scene" title="New scene in this chapter">+</button>`).replace('<span class="wc"></span>', `<span class="wc">${n || ''}</span>`);
     for (const sc of children(P, ch.id, 'scene')) h += row(sc, 'scene indent');
   }
   for (const sc of children(P, null, 'scene')) h += row(sc, 'scene');
@@ -726,7 +733,7 @@ function treeClick(e) {
   const id = rowEl?.dataset.id;
   const cat = rowEl?.dataset.cat;
   const doc = id && P.docs[id];
-  if (act === 'add-chapter') { const t = prompt('Chapter title', 'New chapter'); if (t) { const d = addDoc(P, { kind: 'chapter', title: t }); persist(); loadDoc(addDoc(P, { kind: 'scene', parent: d.id, title: 'Scene 1' })); } return; }
+  if (act === 'add-chapter') { const t = prompt('Chapter title', 'New chapter'); if (t) { const d = addDoc(P, { kind: 'chapter', title: t }); persist(); loadDoc(addDoc(P, { kind: 'scene', parent: d.id, title: 'Scene 1', status: 'idea' })); } return; }
   if (act === 'add-scene-root') { const t = prompt('Scene title', 'New scene'); if (t) { persist(); loadDoc(addDoc(P, { kind: 'scene', title: t })); } return; }
   if (act === 'add-scene') { const t = prompt('Scene title', 'New scene'); if (t) { persist(); loadDoc(addDoc(P, { kind: 'scene', parent: id, title: t })); } return; }
   if (act === 'add-category') { const t = prompt('Category name (e.g. Factions, Timeline, Research)'); if (t && !P.categories.includes(t)) { P.categories.push(t); persist(); renderTree(); } return; }
@@ -763,17 +770,85 @@ function treeClick(e) {
     return;
   }
   if (cat && !btn) { P.collapsed = P.collapsed || []; P.collapsed = P.collapsed.includes(cat) ? P.collapsed.filter((c) => c !== cat) : [...P.collapsed, cat]; persist(); renderTree(); return; }
-  if (doc && !btn) loadDoc(doc);
+  if (doc && !btn) return doc.kind === 'chapter' ? enterPlan(doc.id) : loadDoc(doc);
 }
 function firstDoc() {
   const m = manuscriptDocs(P);
-  return m.find((d) => d.kind === 'scene') || m[0] || Object.values(P.docs)[0] || addDoc(P, { kind: 'scene', title: 'Scene 1' });
+  return m.find((d) => d.kind === 'scene') || Object.values(P.docs).find((d) => d.kind !== 'chapter') || addDoc(P, { kind: 'scene', title: 'Scene 1', status: 'idea' });
 }
 function openWikiByName(name) {
   const d = entityByName(name);
   if (d) return loadDoc(d);
   const cat = prompt(`No wiki entry called "${name}". Create it in which category?\n${P.categories.join(', ')}`, P.categories[0]);
   if (cat) { if (!P.categories.includes(cat)) P.categories.push(cat); persist(); loadDoc(addDoc(P, { kind: 'wiki', category: cat, title: name, content: wikiTemplate(cat) })); }
+}
+
+// ---------- Plan and Write modes ----------
+// Chapters are containers with a plan (synopsis). Scenes hold the prose, plus their own synopsis and status.
+let mode = 'write';
+const STATUS = { idea: 'Idea', drafting: 'Drafting', revised: 'Revised', done: 'Done' };
+function migrateChapters(p) {
+  for (const d of Object.values(p.docs)) if (d.kind === 'chapter' && d.content && d.content.trim() && !d.synopsis) { d.synopsis = d.content.trim(); d.content = ''; }
+}
+function setMode(m, render = true) {
+  mode = m;
+  document.body.classList.toggle('planmode', m === 'plan');
+  document.querySelectorAll('#modeswitch button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  if (m === 'plan') { $('#doctitle').value = P.title; $('#dockind').textContent = 'Plan'; hideLinkPrompt(); }
+  else if (cur) { $('#doctitle').value = cur.title; }
+  if (render) { renderTree(); if (m === 'plan') renderPlan(); else view.focus(); }
+}
+function enterPlan(chapterId) {
+  if (cur && view) cur.content = view.state.doc.toString();
+  setMode('plan');
+  if (chapterId) setTimeout(() => document.querySelector(`.pch[data-id="${chapterId}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 30);
+}
+function renderPlan() {
+  const card = (sc) => `<div class="pcard st-${sc.status || 'idea'}" data-id="${sc.id}">
+      <div class="pchead"><span class="sdot st-${sc.status || 'idea'}"></span><input class="ptitle" data-f="title" value="${esc(sc.title)}"></div>
+      <textarea data-f="synopsis" rows="4" placeholder="What happens? Whose point of view? What changes by the end?">${esc(sc.synopsis || '')}</textarea>
+      <div class="pcfoot"><select data-f="status">${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${(sc.status || 'idea') === k ? 'selected' : ''}>${v}</option>`).join('')}</select><span class="pwc">${words(sc.content).toLocaleString()} words</span><span class="sp"></span><button class="link" data-pa="left" title="Move earlier">←</button><button class="link" data-pa="right" title="Move later">→</button><button class="link" data-pa="del" title="Delete scene">×</button><button class="primary small" data-pa="write">Write</button></div>
+    </div>`;
+  const chapter = (ch, i) => {
+    const scenes = children(P, ch.id, 'scene'); const n = scenes.reduce((a, s) => a + words(s.content), 0);
+    return `<section class="pch" data-id="${ch.id}">
+      <div class="pchhead"><span class="pnum">Chapter ${i + 1}</span><input class="pchtitle" data-f="title" value="${esc(ch.title)}"><span class="pwc">${scenes.length} scene${scenes.length === 1 ? '' : 's'} · ${n.toLocaleString()} words</span><span class="sp"></span><button class="link" data-pa="up" title="Move chapter up">↑</button><button class="link" data-pa="down" title="Move chapter down">↓</button><button class="link" data-pa="delch" title="Delete chapter">×</button></div>
+      <textarea class="pchsyn" data-f="synopsis" rows="2" placeholder="Chapter plan: what this chapter does in the story">${esc(ch.synopsis || '')}</textarea>
+      <div class="pcards">${scenes.map(card).join('')}<button class="padd" data-pa="addscene">+ Add scene</button></div>
+    </section>`;
+  };
+  const loose = children(P, null, 'scene');
+  const done = manuscriptDocs(P).filter((d) => d.kind === 'scene');
+  const counts = Object.keys(STATUS).map((k) => `${done.filter((d) => (d.status || 'idea') === k).length} ${STATUS[k].toLowerCase()}`).join(' · ');
+  $('#planview').innerHTML = `<div class="planinner">
+    <div class="phead"><div><b>${esc(P.title)}</b><span class="pwc">${projectWords(P).toLocaleString()} words · ${counts}</span></div>
+    <p class="hint">Plan here: chapters hold scenes, and each scene card is a short plan of what happens. Press <b>Write</b> on a card to draft that scene's prose. The manuscript is the scenes, in this order.</p></div>
+    ${children(P, null, 'chapter').map(chapter).join('')}
+    ${loose.length ? `<section class="pch" data-id=""><div class="pchhead"><span class="pnum">Not in a chapter</span></div><div class="pcards">${loose.map(card).join('')}</div></section>` : ''}
+    <button class="padd wide" data-pa="addchapter">+ Add chapter</button>
+  </div>`;
+}
+function planInput(e) {
+  const f = e.target.dataset.f; if (!f) return;
+  const host = e.target.closest('[data-id]'); const d = P.docs[host?.dataset.id]; if (!d) return;
+  d[f] = e.target.value;
+  if (f === 'status') { const c = e.target.closest('.pcard'); c.className = c.className.replace(/st-\w+/, 'st-' + d.status); c.querySelector('.sdot').className = 'sdot st-' + d.status; }
+  persist(); if (f !== 'synopsis') renderTree();
+}
+function planClick(e) {
+  const b = e.target.closest('[data-pa]'); if (!b) return;
+  const a = b.dataset.pa, sec = b.closest('.pch'), cardEl = b.closest('.pcard');
+  const d = cardEl ? P.docs[cardEl.dataset.id] : sec && P.docs[sec.dataset.id];
+  const move = (doc, dir) => { const sibs = children(P, doc.parent, doc.kind); const i = sibs.indexOf(doc), j = i + dir; if (j < 0 || j >= sibs.length) return; const o = sibs[j].order; sibs[j].order = doc.order; doc.order = o; };
+  if (a === 'write') return loadDoc(d);
+  if (a === 'left' || a === 'up') move(d, -1);
+  if (a === 'right' || a === 'down') move(d, 1);
+  if (a === 'del' && confirm(`Delete the scene "${d.title}"? Its text will be lost.`)) delete P.docs[d.id];
+  if (a === 'delch') { const k = children(P, d.id); if (confirm(k.length ? `Delete "${d.title}" and its ${k.length} scenes?` : `Delete "${d.title}"?`)) { k.forEach((x) => delete P.docs[x.id]); delete P.docs[d.id]; } }
+  if (a === 'addscene') { const n = children(P, sec.dataset.id, 'scene').length + 1; addDoc(P, { kind: 'scene', parent: sec.dataset.id, title: `Scene ${n}`, status: 'idea' }); }
+  if (a === 'addchapter') { const n = children(P, null, 'chapter').length + 1; const ch = addDoc(P, { kind: 'chapter', title: `Chapter ${n}` }); addDoc(P, { kind: 'scene', parent: ch.id, title: 'Scene 1', status: 'idea' }); }
+  if (cur && !P.docs[cur.id]) cur = null;
+  persist(); renderTree(); renderPlan();
 }
 
 // ---------- status ----------
@@ -1224,7 +1299,6 @@ function compileManuscript() {
   let out = `# ${P.title}\n\n`;
   for (const ch of children(P, null, 'chapter')) {
     out += `## ${ch.title}\n\n`;
-    if (ch.content.trim()) out += ch.content.trim() + '\n\n';
     for (const sc of children(P, ch.id, 'scene')) out += sc.content.trim() + '\n\n* * *\n\n';
   }
   for (const sc of children(P, null, 'scene')) out += sc.content.trim() + '\n\n* * *\n\n';
@@ -1257,7 +1331,7 @@ function renderProjectPicker() {
 async function switchProject(id) {
   if (cur && view) cur.content = view.state.doc.toString();
   if (P) await DB.put(P);
-  P = projects.find((p) => p.id === id); cur = null;
+  P = projects.find((p) => p.id === id); cur = null; migrateChapters(P);
   S.lastProject = id; saveSettings();
   renderProjectPicker(); loadDoc(firstDoc());
 }
@@ -1354,7 +1428,6 @@ function renderBook() {
     html = `<div class="bk-title">${esc(P.title)}</div>`;
     for (const ch of children(P, null, 'chapter')) {
       html += `<h1 class="bk-chapter">${esc(ch.title)}</h1>`;
-      if (ch.content.trim()) html += renderBookDoc(ch);
       children(P, ch.id, 'scene').forEach((sc, i) => { if (i) html += '<div class="bk-break">⁂</div>'; html += renderBookDoc(sc); });
     }
     for (const sc of children(P, null, 'scene')) html += renderBookDoc(sc);
@@ -1534,6 +1607,7 @@ async function boot() {
   projects = await DB.all();
   if (!projects.length) { const p = seedProject(); p._seed = true; await DB.put(p); projects = [p]; }
   P = projects.find((p) => p.id === S.lastProject) || projects[0];
+  projects.forEach(migrateChapters);
   if (!P.sessionStart || P.sessionStart.date !== today() || P.sessionStart.words == null) P.sessionStart = { date: today(), words: projectWords(P) };
   makeEditor();
   renderProjectPicker();
@@ -1543,7 +1617,13 @@ async function boot() {
   $('#tree').addEventListener('click', treeClick);
   $('#panel').addEventListener('click', panelClick);
   $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
-  $('#doctitle').addEventListener('input', (e) => { cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
+  $('#doctitle').addEventListener('input', (e) => { if (mode === 'plan') { P.title = e.target.value || 'Untitled project'; renderProjectPicker(); } else cur.title = e.target.value || 'Untitled'; persist(); renderTree(); });
+  $('#modeswitch').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b) b.dataset.mode === 'plan' ? enterPlan() : loadDoc(cur && P.docs[cur.id] ? cur : firstDoc()); });
+  $('#planview').addEventListener('input', planInput);
+  $('#planview').addEventListener('change', planInput);
+  $('#planview').addEventListener('click', planClick);
+  $('#sb-syn').addEventListener('input', (e) => { cur.synopsis = e.target.value; persist(); });
+  $('#sb-status').addEventListener('change', (e) => { cur.status = e.target.value; persist(); renderTree(); });
   $('#project').addEventListener('change', (e) => projectPicked(e.target.value));
   $('#btn-settings').addEventListener('click', openSettings);
   $('#aliasadd').addEventListener('keydown', (e) => {
